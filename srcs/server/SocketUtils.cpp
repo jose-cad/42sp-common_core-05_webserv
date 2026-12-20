@@ -8,8 +8,8 @@ SocketUtils::SocketUtils(const SocketUtils &) {}
 SocketUtils &SocketUtils::operator=(const SocketUtils &) { return *this; }
 SocketUtils::~SocketUtils() {}
 
-int SocketUtils::createListeningSocket(int port) {
-	int listenFd = socket(AF_INET, SOCK_STREAM, 0);
+int SocketUtils::createListeningSocket(uint32_t addr, int port) {
+	int listenFd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (listenFd < 0)
 		throw std::runtime_error("Failed to create socket");
 	int opt = 1;
@@ -25,7 +25,7 @@ int SocketUtils::createListeningSocket(int port) {
 	struct sockaddr_in serverAddr;
 	std::memset(&serverAddr, 0, sizeof(serverAddr));
 	serverAddr.sin_family = AF_INET;
-	serverAddr.sin_addr.s_addr = INADDR_ANY;
+	serverAddr.sin_addr.s_addr = addr;
 	serverAddr.sin_port = htons(port);
 	if (bind(listenFd, reinterpret_cast<struct sockaddr*>(&serverAddr), sizeof(serverAddr)) < 0) {
 		close(listenFd);
@@ -45,8 +45,5 @@ void SocketUtils::setNonBlocking(int fd) {
 }
 
 time_t SocketUtils::getCurrentTime() {
-	struct timeval tv;
-
-	gettimeofday(&tv, NULL);
-	return tv.tv_sec;
+	return std::time(NULL);
 }

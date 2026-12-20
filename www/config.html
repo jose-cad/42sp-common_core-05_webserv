@@ -237,7 +237,7 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
   <a href="#s1">Config::load</a>
   <a href="#s2">parseServerBlock</a>
   <a href="#s3">parseLocationBlock</a>
-  <a href="#s4">Helpers de Parse</a>
+  <a href="#s4">Helpers e Validação</a>
   <a href="#s5">ServerConfig</a>
   <a href="#s6">LocationConfig</a>
   <a href="#s7">Hierarquia de dados</a>
@@ -249,8 +249,9 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s0">
   <div class="overview">
     <h2>// O que este módulo faz e por que existe</h2>
-    <p>O módulo Config é o <strong>primeiro a rodar</strong> no servidor — antes de qualquer socket, qualquer conexão. Ele lê o arquivo de texto <code>webserv.conf</code> e transforma esse texto em objetos C++ que o resto do servidor usa para tomar decisões.</p>
-    <p>Resultado final: um <code>std::vector&lt;ServerConfig&gt;</code> onde cada <code>ServerConfig</code> contém uma porta, um server_name, regras de erro e um vetor de <code>LocationConfig</code> com as rotas. Tudo isso é passado para o <code>WebServ</code> que lê essas estruturas durante toda a vida do servidor.</p>
+    <p>O módulo Config é o <strong>primeiro a rodar</strong> no servidor — antes de qualquer socket, qualquer conexão. Ele lê o arquivo de texto <code>webserv.conf</code> (ou o caminho passado em <code>argv[1]</code>) e transforma esse texto em objetos C++ que o resto do servidor usa para tomar decisões.</p>
+    <p>Resultado final: um <code>std::vector&lt;ServerConfig&gt;</code> onde cada <code>ServerConfig</code> contém uma ou mais <code>ListenAddress</code> (host, porta e endereço já resolvido), um server_name, páginas de erro <strong>já carregadas em memória</strong> e um vetor de <code>LocationConfig</code> com as rotas. Tudo isso é passado para o <code>WebServ</code>, que lê essas estruturas durante toda a vida do servidor.</p>
+    <p>O parser é <strong>estrito</strong>: toda diretiva termina com <code>;</code>, diretiva desconhecida ou repetida é erro, valores são validados e qualquer problema aborta o startup com a mensagem <code>Config error at line N: ...</code>. Nada é ignorado silenciosamente.</p>
     <p>O módulo tem <strong>3 classes</strong>: <code>Config</code> (lê e valida o arquivo), <code>ServerConfig</code> (representa um bloco <code>server {}</code>), <code>LocationConfig</code> (representa um bloco <code>location {}</code>).</p>
   </div>
 </div>
@@ -265,119 +266,146 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> Config::<span class="name">load</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">filename</span>)
+      <span class="kw">void</span> Config::<span class="name">load</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">filename</span>, <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">workingDir</span>)
     </div>
     <div class="func-body">
 
       <div class="func-section">
         <div class="func-label">Recebe de quem / quando</div>
-        <div class="func-text">Chamada diretamente pelo <code>main()</code> logo depois de criar o objeto Config: <code>config.load(argv[1])</code>. Recebe o caminho do arquivo de configuração como string. É a única função pública de leitura do módulo — todo o resto é privado.</div>
+        <div class="func-text">Chamada diretamente pelo <code>main()</code> dentro do <code>try/catch</code>: <code>config.load(configPath, findWorkingDir(envp))</code>. O <code>configPath</code> é <code>argv[1]</code> ou, sem argumentos, <code>"webserv.conf"</code>. O segundo parâmetro é o diretório de trabalho absoluto, usado para transformar caminhos relativos do arquivo em absolutos. É a única função pública de leitura do módulo — todo o resto é privado.</div>
       </div>
 
       <div class="func-section">
         <div class="func-label">O que faz — passo a passo</div>
         <div class="func-text">
-          <strong>1.</strong> Abre o arquivo com <code>std::ifstream</code>. Se falhar → lança <code>std::runtime_error</code>. Esse erro é capturado pelo <code>try/catch</code> no <code>main()</code>.<br><br>
-          <strong>2.</strong> Lê linha por linha com <code>std::getline</code>. Para cada linha: remove comentários (<code>stripComment</code>), quebra em tokens (<code>tokenize</code>), ignora linhas vazias.<br><br>
-          <strong>3.</strong> Espera encontrar exatamente <code>server {</code> como dois tokens. Se encontrar → chama <code>parseServerBlock()</code> que consome as linhas seguintes até o <code>}</code> correspondente e preenche um <code>ServerConfig</code>. Empurra o <code>ServerConfig</code> preenchido para <code>servers</code>.<br><br>
-          <strong>4.</strong> Se encontrar qualquer coisa que não seja <code>server {</code> no nível raiz → lança exceção. Não há flexibilidade — o formato é exato.
+          <strong>1.</strong> Guarda o diretório de trabalho em <code>cwd</code>, zera <code>lineNumber</code> e abre o arquivo com <code>std::ifstream</code>. Se falhar → lança <code>std::runtime_error("Could not open config file: ...")</code>, capturado pelo <code>try/catch</code> do <code>main()</code>.<br><br>
+          <strong>2.</strong> Em loop, pede a próxima linha útil a <code>nextLine()</code> (que já remove comentário, ponto e vírgula e quebra em tokens). Exige exatamente <code>server {</code> como dois tokens e sem <code>;</code>. Qualquer outra coisa no nível raiz → <code>expected 'server {'</code>.<br><br>
+          <strong>3.</strong> Guarda a linha do <code>server {</code> em <code>startLine</code>, chama <code>parseServerBlock()</code> para preencher o <code>ServerConfig</code> e em seguida <code>validateServer()</code> — que checa regras do bloco inteiro. Só então empurra o resultado para <code>servers</code>.<br><br>
+          <strong>4.</strong> Quando o arquivo acaba, chama <code>validateAll()</code>, que valida a combinação de todos os servers (por exemplo, arquivo sem nenhum <code>server</code> é erro).
         </div>
       </div>
 
       <div class="func-section">
         <div class="func-label">O que retorna / para quem</div>
-        <div class="func-text">Retorna void. O resultado fica em <code>servers</code> (atributo privado). O <code>main()</code> acessa via <code>config.getServers()</code> — que retorna <code>const std::vector&lt;ServerConfig&gt; &amp;</code> — e passa para o construtor do <code>WebServ</code>.</div>
+        <div class="func-text">Retorna void. O resultado fica em <code>servers</code> (atributo privado). O <code>main()</code> passa o próprio objeto <code>Config</code> ao construtor do <code>WebServ</code>, que consulta <code>config.getServers()</code> — retorna <code>const std::vector&lt;ServerConfig&gt; &amp;</code>.</div>
       </div>
 
       <div class="code-block">
         <div class="code-file">Config.cpp — Config::load()</div>
-        <pre><span class="type">std::ifstream</span> <span class="var">file</span>(filename.<span class="fn">c_str</span>());  <span class="cmt">// c_str() porque é C++98 — ifstream não aceita std::string diretamente</span>
+        <pre>cwd = workingDir;
+lineNumber = <span class="num">0</span>;
+<span class="type">std::ifstream</span> <span class="var">file</span>(filename.<span class="fn">c_str</span>());  <span class="cmt">// c_str() porque é C++98 — ifstream não aceita std::string</span>
 <span class="kw">if</span> (!file.<span class="fn">is_open</span>())
     <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Could not open config file: "</span> + filename);
-
-<span class="type">std::string</span> <span class="var">line</span>;
-<span class="kw">while</span> (<span class="type">std::getline</span>(<span class="var">file</span>, <span class="var">line</span>)) {     <span class="cmt">// lê linha por linha até EOF</span>
-    <span class="fn">stripComment</span>(<span class="var">line</span>);               <span class="cmt">// remove tudo após '#'</span>
-    <span class="type">std::vector</span>&lt;<span class="type">std::string</span>&gt; <span class="var">tokens</span> = <span class="fn">tokenize</span>(<span class="var">line</span>);
-    <span class="kw">if</span> (<span class="var">tokens</span>.<span class="fn">empty</span>()) <span class="kw">continue</span>;   <span class="cmt">// linha em branco ou só comentário</span>
-    <span class="kw">if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"server"</span> &amp;&amp; <span class="var">tokens</span>.<span class="fn">size</span>() == <span class="num">2</span> &amp;&amp; <span class="var">tokens</span>[<span class="num">1</span>] == <span class="str">"{"</span>) {
-        <span class="type">ServerConfig</span> <span class="var">server</span>;             <span class="cmt">// criado na stack, copiado depois</span>
-        <span class="fn">parseServerBlock</span>(<span class="var">file</span>, <span class="var">server</span>); <span class="cmt">// consome linhas até o '}' do server</span>
-        <span class="var">servers</span>.<span class="fn">push_back</span>(<span class="var">server</span>);
-    }
-    <span class="kw">else</span>
-        <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid config file format..."</span>);
-}</pre>
+<span class="type">std::vector</span>&lt;<span class="type">std::string</span>&gt; <span class="var">tokens</span>;
+<span class="type">bool</span> <span class="var">hasSemicolon</span>;
+<span class="kw">while</span> (<span class="fn">nextLine</span>(<span class="var">file</span>, <span class="var">tokens</span>, <span class="var">hasSemicolon</span>)) {
+    <span class="kw">if</span> (hasSemicolon || tokens.<span class="fn">size</span>() != <span class="num">2</span> || tokens[<span class="num">0</span>] != <span class="str">"server"</span> || tokens[<span class="num">1</span>] != <span class="str">"{"</span>)
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"expected 'server {'"</span>);
+    <span class="type">int</span> <span class="var">startLine</span> = lineNumber;       <span class="cmt">// para reportar erros do bloco na linha do 'server {'</span>
+    <span class="type">ServerConfig</span> <span class="var">server</span>;
+    <span class="fn">parseServerBlock</span>(<span class="var">file</span>, <span class="var">server</span>);  <span class="cmt">// consome linhas até o '}' do server</span>
+    <span class="fn">validateServer</span>(<span class="var">server</span>, <span class="var">startLine</span>);
+    <span class="var">servers</span>.<span class="fn">push_back</span>(<span class="var">server</span>);
+}
+<span class="fn">validateAll</span>();                         <span class="cmt">// regras entre servers (duplicatas, conflitos)</span></pre>
       </div>
 
       <div class="box box-syntax">
         <code>std::ifstream file(filename.c_str())</code> — em C++98, o construtor de <code>ifstream</code> aceita apenas <code>const char*</code>, não <code>std::string</code>. Por isso o <code>.c_str()</code> que converte a string para ponteiro C. Em C++11 isso seria desnecessário.
       </div>
 
-      <div class="box box-syntax">
-        <code>std::getline(file, line)</code> — retorna uma referência ao stream. Em contexto booleano (dentro do while), o stream é convertido para bool: <code>true</code> se a leitura funcionou, <code>false</code> se chegou ao EOF ou ocorreu erro. É o idioma padrão C++ para ler linha por linha.
-      </div>
-
       <div class="box box-why">
-        O arquivo é lido linha por linha em vez de carregado inteiro na memória porque o arquivo de configuração pode ser grande. Também porque processar linha por linha permite detectar erros de formato exatamente onde ocorrem — sabemos em qual linha o problema está.
+        O arquivo é lido linha por linha, com um contador <code>lineNumber</code> incrementado a cada <code>getline</code>. Assim cada erro é lançado por <code>error(reason)</code>, que monta <code>"Config error at line N: reason"</code> — você sabe exatamente qual linha corrigir. O <code>main()</code> imprime isso como <code>Fatal Error: ...</code> e sai com código 1.
       </div>
 
     </div>
   </div>
 
-  <!-- stripComment -->
+  <!-- nextLine -->
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> Config::<span class="name">stripComment</span>(<span class="type">std::string</span> &amp;<span class="param">line</span>)
+      <span class="kw">bool</span> Config::<span class="name">nextLine</span>(<span class="type">std::ifstream</span> &amp;<span class="param">file</span>, <span class="type">std::vector</span>&lt;<span class="type">std::string</span>&gt; &amp;<span class="param">tokens</span>, <span class="kw">bool</span> &amp;<span class="param">hasSemicolon</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">O que faz</div>
-        <div class="func-text">Encontra o primeiro <code>#</code> na linha e apaga tudo a partir daí com <code>erase(pos)</code>. Modifica a string <strong>in-place</strong> (por referência).</div>
+        <div class="func-text">Lê a <strong>próxima linha não vazia</strong>, e já a entrega pronta para o parser. Retorna <code>true</code> se achou uma linha, <code>false</code> no EOF. Passos, nesta ordem:<br><br>
+        <strong>1.</strong> incrementa <code>lineNumber</code>;<br>
+        <strong>2.</strong> apaga tudo a partir do primeiro <code>#</code> (comentário);<br>
+        <strong>3.</strong> usa <code>find_last_not_of(" \t\r")</code> para descartar espaços finais — e <code>\r</code> de arquivos com fim de linha Windows; linha em branco é pulada com <code>continue</code>;<br>
+        <strong>4.</strong> se o último caractere é <code>;</code>, remove-o e marca <code>hasSemicolon = true</code>;<br>
+        <strong>5.</strong> se ainda sobrar algum <code>;</code> no meio da linha → erro <code>unexpected ';'</code>;<br>
+        <strong>6.</strong> quebra em tokens com <code>istringstream</code>; se não sobrou token nenhum (linha era só <code>;</code>) → erro <code>empty directive</code>.</div>
       </div>
       <div class="code-block">
-        <div class="code-file">Config.cpp — stripComment()</div>
-        <pre><span class="type">size_t</span> <span class="var">pos</span> = line.<span class="fn">find</span>(<span class="str">'#'</span>);
-<span class="kw">if</span> (<span class="var">pos</span> != <span class="type">std::string</span>::npos)   <span class="cmt">// npos = "não encontrado" = maior size_t possível</span>
-    line.<span class="fn">erase</span>(<span class="var">pos</span>);              <span class="cmt">// erase(pos) sem segundo arg apaga até o fim</span></pre>
-      </div>
-      <div class="box box-syntax">
-        <code>std::string::npos</code> é uma constante estática do tipo <code>size_t</code> com valor máximo (normalmente <code>-1</code> em aritmética sem sinal, que é o maior valor possível). <code>find()</code> retorna <code>npos</code> quando não encontra. <code>erase(pos)</code> sem segundo argumento apaga da posição <code>pos</code> até o fim — equivalente a <code>erase(pos, string::npos)</code>.
-      </div>
-      <div class="box box-why">
-        Passagem por referência (<code>std::string &amp;</code>) evita copiar a string. A função modifica diretamente o objeto que foi passado. Se fosse <code>const std::string &amp;</code> não poderia modificar — sem o const, pode.
-      </div>
-    </div>
-  </div>
-
-  <!-- tokenize -->
-  <div class="func">
-    <div class="func-sig">
-      <span class="type">std::vector</span>&lt;<span class="type">std::string</span>&gt; Config::<span class="name">tokenize</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">line</span>)
-    </div>
-    <div class="func-body">
-      <div class="func-section">
-        <div class="func-label">O que faz</div>
-        <div class="func-text">Quebra a linha em palavras separadas por qualquer whitespace (espaço, tab, múltiplos espaços). Retorna um <code>vector&lt;string&gt;</code> com as palavras.</div>
-      </div>
-      <div class="code-block">
-        <div class="code-file">Config.cpp — tokenize()</div>
-        <pre><span class="type">std::vector</span>&lt;<span class="type">std::string</span>&gt; <span class="var">tokens</span>;
-<span class="type">std::string</span> <span class="var">token</span>;
-<span class="type">std::istringstream</span> <span class="var">tokenStream</span>(<span class="var">line</span>);   <span class="cmt">// trata a string como um stream</span>
-<span class="kw">while</span> (<span class="var">tokenStream</span> >> <span class="var">token</span>) {           <span class="cmt">// >> pula whitespace, lê até próximo whitespace</span>
-    <span class="var">tokens</span>.<span class="fn">push_back</span>(<span class="var">token</span>);
+        <div class="code-file">Config.cpp — nextLine()</div>
+        <pre><span class="kw">while</span> (<span class="type">std::getline</span>(<span class="var">file</span>, <span class="var">line</span>)) {
+    ++lineNumber;
+    <span class="type">size_t</span> <span class="var">hash</span> = line.<span class="fn">find</span>(<span class="str">'#'</span>);
+    <span class="kw">if</span> (<span class="var">hash</span> != <span class="type">std::string</span>::npos)
+        line.<span class="fn">erase</span>(<span class="var">hash</span>);                          <span class="cmt">// remove o comentário</span>
+    <span class="type">size_t</span> <span class="var">last</span> = line.<span class="fn">find_last_not_of</span>(<span class="str">" \t\r"</span>);
+    <span class="kw">if</span> (<span class="var">last</span> == <span class="type">std::string</span>::npos)
+        <span class="kw">continue</span>;                                 <span class="cmt">// linha em branco</span>
+    line.<span class="fn">erase</span>(<span class="var">last</span> + <span class="num">1</span>);
+    hasSemicolon = (line[line.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">';'</span>);
+    <span class="kw">if</span> (hasSemicolon)
+        line.<span class="fn">erase</span>(line.<span class="fn">length</span>() - <span class="num">1</span>);
+    <span class="kw">if</span> (line.<span class="fn">find</span>(<span class="str">';'</span>) != <span class="type">std::string</span>::npos)
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"unexpected ';'"</span>);
+    tokens.<span class="fn">clear</span>();
+    <span class="type">std::istringstream</span> <span class="var">stream</span>(line);
+    <span class="type">std::string</span> <span class="var">token</span>;
+    <span class="kw">while</span> (<span class="var">stream</span> &gt;&gt; <span class="var">token</span>)                  <span class="cmt">// &gt;&gt; pula whitespace e lê até o próximo</span>
+        tokens.<span class="fn">push_back</span>(<span class="var">token</span>);
+    <span class="kw">if</span> (tokens.<span class="fn">empty</span>())
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"empty directive"</span>);
+    <span class="kw">return</span> (<span class="kw">true</span>);
 }
-<span class="kw">return</span> (<span class="var">tokens</span>);</pre>
+<span class="kw">return</span> (<span class="kw">false</span>);</pre>
       </div>
       <div class="box box-syntax">
-        <code>std::istringstream</code> é um stream que lê de uma string em vez de um arquivo. O operador <code>&gt;&gt;</code> num stream de string funciona igual ao <code>cin &gt;&gt;</code>: pula whitespace no início, lê até o próximo whitespace. Isso faz com que múltiplos espaços/tabs entre tokens sejam tratados como um único separador automaticamente.
+        <code>std::string::npos</code> é uma constante estática do tipo <code>size_t</code> com valor máximo. <code>find()</code> e <code>find_last_not_of()</code> retornam <code>npos</code> quando não encontram. <code>erase(pos)</code> sem segundo argumento apaga da posição <code>pos</code> até o fim.
+      </div>
+      <div class="box box-syntax">
+        <code>std::istringstream</code> é um stream que lê de uma string em vez de um arquivo. O operador <code>&gt;&gt;</code> pula whitespace no início e lê até o próximo whitespace — múltiplos espaços/tabs entre tokens viram um único separador automaticamente.
       </div>
       <div class="box box-note">
-        Resultado para a linha <code>"  location  /uploads/  {  "</code>: <code>tokens[0]="location"</code>, <code>tokens[1]="/uploads/"</code>, <code>tokens[2]="{"</code>. Espaços extras e tabs são ignorados automaticamente.
+        Resultado para a linha <code>"  location  /uploads/  {  "</code>: <code>tokens[0]="location"</code>, <code>tokens[1]="/uploads/"</code>, <code>tokens[2]="{"</code>, e <code>hasSemicolon=false</code>. Para <code>"  listen 8080 ;"</code>: <code>tokens = {"listen","8080"}</code> e <code>hasSemicolon=true</code>.
       </div>
       <div class="box box-why">
-        Usar <code>istringstream</code> + <code>&gt;&gt;</code> é o idioma mais idiomático em C++ para split por whitespace. A alternativa seria iterar caractere por caractere — muito mais verboso. A desvantagem é que não preserva ordem de múltiplas palavras em valores (mas nenhum valor no conf precisa disso).
+        Concentrar a limpeza em um único lugar faz com que <code>parseServerBlock</code> e <code>parseLocationBlock</code> recebam sempre dados já normalizados, e que a regra "diretiva termina com <code>;</code>, chaves não" seja verificada em um só ponto: o parser olha <code>hasSemicolon</code> e decide.
+      </div>
+    </div>
+  </div>
+
+  <!-- absolutePath + findWorkingDir -->
+  <div class="func">
+    <div class="func-sig">
+      <span class="type">std::string</span> Config::<span class="name">absolutePath</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">path</span>) <span class="kw">const</span>
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">O que faz</div>
+        <div class="func-text">Torna absolutos os caminhos relativos do conf (<code>root www</code>, <code>upload_store www/uploads</code>, <code>cgi_path ./cgi_tester</code>) usando <code>cwd</code>. Caminho vazio, já absoluto (começa com <code>/</code>) ou <code>cwd</code> vazio → devolve o caminho sem mexer. <code>"."</code> vira o próprio <code>cwd</code>; <code>"./x"</code> vira <code>cwd + "/x"</code>; qualquer outro relativo vira <code>cwd + "/" + path</code>.</div>
+      </div>
+      <div class="func-section">
+        <div class="func-label">De onde vem o cwd — findWorkingDir() no main.cpp</div>
+        <div class="func-text">O projeto não pode usar <code>getcwd()</code>, então o <code>main()</code> procura <code>PWD=</code> em <code>envp</code>. Mas <strong>só confia nele se for o mesmo diretório de verdade</strong>: faz <code>stat()</code> do <code>PWD</code> e de <code>"."</code> e compara <code>st_dev</code> e <code>st_ino</code>. Se não bater (ou não houver PWD), devolve <code>""</code> e os caminhos relativos permanecem relativos.</div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">main.cpp — findWorkingDir()</div>
+        <pre><span class="kw">if</span> (stat(envp[i] + <span class="num">4</span>, &amp;pwdStat) == <span class="num">0</span> &amp;&amp; stat(<span class="str">"."</span>, &amp;dotStat) == <span class="num">0</span>
+    &amp;&amp; pwdStat.st_dev == dotStat.st_dev &amp;&amp; pwdStat.st_ino == dotStat.st_ino) {
+    <span class="type">std::string</span> <span class="var">dir</span> = envp[i] + <span class="num">4</span>;
+    <span class="kw">while</span> (dir.<span class="fn">length</span>() &gt; <span class="num">1</span> &amp;&amp; dir[dir.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'/'</span>)
+        dir.<span class="fn">erase</span>(dir.<span class="fn">length</span>() - <span class="num">1</span>);   <span class="cmt">// tira '/' finais</span>
+    <span class="kw">return</span> (dir);
+}</pre>
+      </div>
+      <div class="box box-why">
+        Uma variável de ambiente é só texto: pode estar desatualizada (ex.: o processo foi lançado de outro diretório com o <code>PWD</code> herdado). Comparar dispositivo + inode garante que o <code>PWD</code> aponta para o mesmo diretório que o processo realmente usa.
       </div>
     </div>
   </div>
@@ -399,53 +427,77 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">Recebe de quem</div>
-        <div class="func-text">Chamada por <code>load()</code> quando encontra <code>server {</code>. Recebe o <strong>mesmo ifstream</strong> que o load está usando — o cursor de leitura do arquivo já está na linha após o <code>server {</code>. Recebe também uma referência para o <code>ServerConfig</code> que deve preencher.</div>
-      </div>
-
-      <div class="func-section">
-        <div class="func-label">Por que o ifstream é passado por referência</div>
-        <div class="func-text">O <code>ifstream</code> representa a posição atual de leitura no arquivo. Se fosse passado por cópia, a função leria do início do arquivo. Passando por referência, <code>parseServerBlock</code> continua do ponto onde <code>load()</code> parou — esse é o mecanismo que permite parsear blocos aninhados sequencialmente.</div>
+        <div class="func-text">Chamada por <code>load()</code> quando encontra <code>server {</code>. Recebe o <strong>mesmo ifstream</strong> que o load está usando — o cursor de leitura já está na linha após o <code>server {</code> — e uma referência para o <code>ServerConfig</code> que deve preencher. Passar o stream por referência é o que permite continuar do ponto onde <code>load()</code> parou.</div>
       </div>
 
       <div class="func-section">
         <div class="func-label">Como funciona — o loop de leitura</div>
-        <div class="func-text">Mesmo padrão de <code>load()</code>: getline → stripComment → tokenize → testa o primeiro token. A diferença: quando encontra <code>}</code> faz <code>return</code> imediatamente. Quando encontra <code>location /path {</code>, cria um <code>LocationConfig(tokens[1])</code>, chama <code>parseLocationBlock(file, location)</code> — passando o mesmo stream — e depois faz <code>server.addLocation(location)</code>.</div>
+        <div class="func-text">Mantém dois <code>std::set&lt;std::string&gt;</code> locais: <code>seen</code> (diretivas já vistas neste bloco) e <code>locationPaths</code> (paths de location já usados). A cada linha de <code>nextLine()</code>:<br><br>
+        • <code>}</code> sozinho e sem <code>;</code> → fim do bloco, <code>return</code>;<br>
+        • <code>location</code> → exige o formato <code>location &lt;path&gt; {</code> sem <code>;</code>, com path começando em <code>/</code> e <strong>sem repetir</strong> um path já declarado; então cria <code>LocationConfig location(tokens[1])</code>, chama <code>parseLocationBlock(file, location)</code> com o mesmo stream e faz <code>server.addLocation(location)</code>;<br>
+        • qualquer outra diretiva → <strong>precisa</strong> terminar em <code>;</code> (senão <code>missing ';' after '...'</code>) e casar com uma das diretivas abaixo. Se não casar (nome desconhecido ou número de argumentos errado) → <code>unknown directive or wrong number of arguments</code>.</div>
+      </div>
+
+      <table class="detail">
+        <thead><tr><th>Diretiva (server)</th><th>Argumentos</th><th>Regras</th></tr></thead>
+        <tbody>
+          <tr><td>listen</td><td>1: <code>porta</code> ou <code>host:porta</code></td><td>Pode repetir (vários endereços). Resolvido por <code>parseListen()</code>. Mesmo <code>addr</code>+<code>port</code> duas vezes no mesmo bloco → <code>duplicate listen</code></td></tr>
+          <tr><td>server_name</td><td>1</td><td>Não pode repetir</td></tr>
+          <tr><td>root</td><td>1</td><td>Não pode repetir; vira caminho absoluto via <code>absolutePath()</code></td></tr>
+          <tr><td>index</td><td>1</td><td>Não pode repetir</td></tr>
+          <tr><td>client_max_body_size</td><td>1</td><td>Não pode repetir; validado por <code>parseBodySize()</code></td></tr>
+          <tr><td>client_timeout</td><td>1</td><td>Não pode repetir; inteiro positivo (<code>parsePositiveInt()</code>), em segundos</td></tr>
+          <tr><td>error_page</td><td>2 ou mais: <code>código... caminho</code></td><td>Vários códigos apontando para o mesmo arquivo; cada código passa por <code>parseErrorCode()</code> (100–599). Repetir um código sobrescreve o anterior</td></tr>
+        </tbody>
+      </table>
+
+      <div class="code-block">
+        <div class="code-file">Config.cpp — parseServerBlock() — estrutura principal</div>
+        <pre><span class="kw">while</span> (<span class="fn">nextLine</span>(<span class="var">file</span>, <span class="var">tokens</span>, <span class="var">hasSemicolon</span>)) {
+    <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="var">name</span> = tokens[<span class="num">0</span>];
+    <span class="kw">if</span> (name == <span class="str">"}"</span> &amp;&amp; tokens.<span class="fn">size</span>() == <span class="num">1</span> &amp;&amp; !hasSemicolon)
+        <span class="kw">return</span>;                                  <span class="cmt">// fim do bloco server — retorno normal</span>
+    <span class="kw">if</span> (name == <span class="str">"location"</span>) {
+        <span class="kw">if</span> (hasSemicolon || tokens.<span class="fn">size</span>() != <span class="num">3</span> || tokens[<span class="num">2</span>] != <span class="str">"{"</span>)
+            <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"expected 'location &lt;path&gt; {'"</span>);
+        <span class="kw">if</span> (tokens[<span class="num">1</span>][<span class="num">0</span>] != <span class="str">'/'</span>)
+            <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"location path must start with '/'"</span>);
+        <span class="kw">if</span> (!locationPaths.<span class="fn">insert</span>(tokens[<span class="num">1</span>]).second)
+            <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"duplicate location '"</span> + tokens[<span class="num">1</span>] + <span class="str">"'"</span>);
+        <span class="type">LocationConfig</span> <span class="var">location</span>(tokens[<span class="num">1</span>]);
+        <span class="fn">parseLocationBlock</span>(<span class="var">file</span>, <span class="var">location</span>);   <span class="cmt">// passa o MESMO stream</span>
+        server.<span class="fn">addLocation</span>(<span class="var">location</span>);
+        <span class="kw">continue</span>;
+    }
+    <span class="kw">if</span> (!hasSemicolon)
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"missing ';' after '"</span> + name + <span class="str">"'"</span>);
+    <span class="type">size_t</span> <span class="var">argc</span> = tokens.<span class="fn">size</span>() - <span class="num">1</span>;
+    <span class="kw">if</span> (name == <span class="str">"listen"</span> &amp;&amp; argc == <span class="num">1</span>) { <span class="cmt">/* parseListen + checa duplicata + addListen */</span> }
+    <span class="kw">else if</span> (name == <span class="str">"server_name"</span> &amp;&amp; argc == <span class="num">1</span>) { <span class="fn">checkDuplicate</span>(<span class="var">seen</span>, <span class="var">name</span>); server.<span class="fn">setServerName</span>(tokens[<span class="num">1</span>]); }
+    <span class="cmt">// ... root, index, client_max_body_size, client_timeout, error_page ...</span>
+    <span class="kw">else</span>
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"unknown directive or wrong number of arguments: '"</span> + name + <span class="str">"'"</span>);
+}
+<span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"server block not closed"</span>);   <span class="cmt">// só chega aqui se EOF sem '}'</span></pre>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">Duplicatas: checkDuplicate()</div>
+        <div class="func-text"><code>checkDuplicate(seen, directive)</code> faz <code>seen.insert(directive).second</code>: o <code>insert</code> de um <code>std::set</code> devolve um <code>pair</code> cujo <code>.second</code> é <code>false</code> se o valor já existia. Se já existia → <code>duplicate directive '...'</code>. Só <code>listen</code> (checa pelo par endereço+porta), <code>error_page</code> e <code>cgi</code> (dentro de location) podem aparecer mais de uma vez.</div>
       </div>
 
       <div class="func-section">
         <div class="func-label">E se o bloco não fechar?</div>
-        <div class="func-text">O <code>while(getline)</code> termina quando chega no EOF sem ter encontrado o <code>}</code>. Depois do while há sempre um <code>throw runtime_error("Server block not closed properly")</code>. O <code>return</code> só acontece dentro do loop quando encontra o <code>}</code> — o throw após o loop é o tratamento de erro de bloco não fechado.</div>
-      </div>
-
-      <div class="code-block">
-        <div class="code-file">Config.cpp — parseServerBlock() — estrutura principal</div>
-        <pre><span class="kw">while</span> (<span class="type">std::getline</span>(<span class="var">file</span>, <span class="var">line</span>)) {
-    <span class="cmt">// ... stripComment, tokenize, skip empty ...</span>
-
-    <span class="kw">if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"}"</span>)
-        <span class="kw">return</span>;                          <span class="cmt">// fim do bloco server — retorno normal</span>
-
-    <span class="kw">else if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"listen"</span> &amp;&amp; <span class="var">tokens</span>.<span class="fn">size</span>() == <span class="num">2</span>) {
-        <span class="type">int</span> <span class="var">port</span> = <span class="fn">parsePort</span>(<span class="var">tokens</span>[<span class="num">1</span>]);   <span class="cmt">// valida e converte</span>
-        <span class="var">server</span>.<span class="fn">setListenPort</span>(<span class="var">port</span>);
-    }
-    <span class="kw">else if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"location"</span> &amp;&amp; <span class="var">tokens</span>.<span class="fn">size</span>() == <span class="num">3</span> &amp;&amp; <span class="var">tokens</span>[<span class="num">2</span>] == <span class="str">"{"</span>) {
-        <span class="type">LocationConfig</span> <span class="var">location</span>(<span class="var">tokens</span>[<span class="num">1</span>]); <span class="cmt">// tokens[1] = o path "/uploads/"</span>
-        <span class="fn">parseLocationBlock</span>(<span class="var">file</span>, <span class="var">location</span>); <span class="cmt">// passa o MESMO stream</span>
-        <span class="var">server</span>.<span class="fn">addLocation</span>(<span class="var">location</span>);      <span class="cmt">// cópia do LocationConfig vai para o vector</span>
-    }
-    <span class="cmt">// ... outros campos: server_name, root, index, error_page, client_max_body_size ...</span>
-}
-<span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Server block not closed properly"</span>); <span class="cmt">// só chega aqui se EOF sem '}'</span></pre>
+        <div class="func-text">O <code>while(nextLine)</code> termina no EOF sem ter visto o <code>}</code>. Depois do while há sempre <code>throw error("server block not closed")</code>. O <code>return</code> só acontece dentro do loop quando encontra o <code>}</code>.</div>
       </div>
 
       <div class="box box-note">
-        <strong>Ordem de verificação dos tokens:</strong> sempre checa <code>tokens[0]</code> (a diretiva) e <code>tokens.size()</code> (número de argumentos) juntos. Ex: <code>tokens[0] == "listen" &amp;&amp; tokens.size() == 2</code> garante que existe exatamente um argumento após o <code>listen</code>. Se tiver mais ou menos tokens, a linha é ignorada silenciosamente (cai no else implícito — não há tratamento de campo desconhecido).
+        <strong>Ordem de verificação:</strong> o parser sempre checa o nome da diretiva e o número de argumentos (<code>argc</code>) juntos. Ex: <code>name == "listen" &amp;&amp; argc == 1</code>. Se o nome existe mas o número de argumentos está errado, cai no <code>else</code> final e vira erro.
       </div>
 
       <div class="box box-flow">
         <strong>Fluxo do cursor do arquivo durante o parse de dois servers:</strong><br>
-        load() lê "server {" → chama parseServerBlock(file) → parseServerBlock lê linhas do servidor 1 → encontra "}" → retorna → load() volta ao while → lê "server {" do servidor 2 → chama parseServerBlock novamente → e assim por diante.
+        load() lê "server {" → chama parseServerBlock(file) → lê as linhas do servidor 1 → encontra "}" → retorna → load() chama validateServer() e volta ao while → lê "server {" do servidor 2 → e assim por diante. No fim, validateAll().
       </div>
 
     </div>
@@ -468,47 +520,76 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">Estrutura idêntica ao parseServerBlock</div>
-        <div class="func-text">Mesmo padrão: loop getline, stripComment, tokenize. Retorna quando encontra <code>}</code>. Lança exceção se chega ao EOF sem fechar. A diferença é o conjunto de diretivas que reconhece — são as diretivas de location: root, index, autoindex, allow_methods, cgi_ext, cgi_path, client_max_body_size, upload_store, return.</div>
+        <div class="func-text">Mesmo padrão: loop com <code>nextLine()</code>, <code>seen</code> para duplicatas, <code>;</code> obrigatório, erro para diretiva desconhecida, <code>location block not closed</code> no EOF. A diferença é o conjunto de diretivas e o que acontece ao fechar o bloco com <code>}</code>.</div>
+      </div>
+
+      <table class="detail">
+        <thead><tr><th>Diretiva (location)</th><th>Argumentos</th><th>Regras</th></tr></thead>
+        <tbody>
+          <tr><td>root</td><td>1</td><td>Não repete; <code>absolutePath()</code></td></tr>
+          <tr><td>index</td><td>1</td><td>Não repete</td></tr>
+          <tr><td>autoindex</td><td>1: <code>on</code> | <code>off</code></td><td>Qualquer outro valor → <code>autoindex must be 'on' or 'off'</code></td></tr>
+          <tr><td>allow_methods</td><td>1 ou mais</td><td>Só <code>GET</code>, <code>POST</code>, <code>DELETE</code> (<code>isHttpMethod()</code>); não repete</td></tr>
+          <tr><td>cgi_methods</td><td>1 ou mais</td><td>Mesmos métodos válidos; não repete. Restringe quais métodos executam o CGI</td></tr>
+          <tr><td>cgi_ext / cgi_path</td><td>1 cada</td><td>Par obrigatório (um sem o outro → erro ao fechar o bloco). <code>cgi_path</code> precisa conter <code>/</code></td></tr>
+          <tr><td>cgi</td><td>2: <code>.ext /interpretador</code></td><td>Pode repetir. Extensão começa com <code>.</code> e tem 2+ caracteres; interpretador precisa conter <code>/</code></td></tr>
+          <tr><td>client_max_body_size</td><td>1</td><td>Não repete; <code>parseBodySize()</code></td></tr>
+          <tr><td>upload_store</td><td>1</td><td>Não repete; o diretório <strong>precisa existir</strong> (<code>isDirectory()</code> via <code>stat</code>)</td></tr>
+          <tr><td>return</td><td>2: <code>código url</code></td><td>Não repete; código só <code>301</code>, <code>302</code>, <code>303</code>, <code>307</code> ou <code>308</code></td></tr>
+        </tbody>
+      </table>
+
+      <div class="func-section">
+        <div class="func-label">allow_methods e cgi_methods — múltiplos valores com validação</div>
+        <div class="func-text">São as diretivas com número variável de tokens (<code>argc &gt;= 1</code>). O loop itera a partir do índice 1 e, para cada token, primeiro valida com <code>isHttpMethod()</code> — <code>"PUT"</code> ou <code>"get"</code> são rejeitados com <code>unsupported method</code> — e só então chama <code>addAllowedMethod()</code> ou <code>addCgiMethod()</code>, conforme o nome da diretiva. As duas compartilham o mesmo ramo do <code>if</code>.</div>
       </div>
 
       <div class="func-section">
-        <div class="func-label">Diretiva allow_methods — múltiplos valores</div>
-        <div class="func-text">É a única diretiva com número variável de tokens. Em vez de checar <code>tokens.size() == N</code>, itera a partir do índice 1 e chama <code>location.addAllowedMethod(tokens[i])</code> para cada token. Isso permite <code>allow_methods GET POST DELETE</code> ou só <code>allow_methods GET</code>.</div>
-      </div>
-
-      <div class="func-section">
-        <div class="func-label">Diretiva return — o redirect</div>
-        <div class="func-text">A mais complexa: <code>return 302 https://www.google.com</code>. O código é lido como string (<code>tokens[1]</code>) e convertido para int via <code>istringstream</code>. A lógica usa o truque <code>iss &gt;&gt; code</code> + <code>iss.get(extra)</code> para garantir que a string é um número puro — sem letras após os dígitos.</div>
+        <div class="func-label">cgi_ext + cgi_path e a diretiva cgi — vão para um mapa</div>
+        <div class="func-text">O par <code>cgi_ext</code>/<code>cgi_path</code> é guardado em <code>cgiExtension</code>/<code>cgiPath</code> enquanto o bloco é lido. Ao chegar no <code>}</code>, o parser verifica que os dois foram dados juntos (<code>location.getCgiExtension().empty() != location.getCgiPath().empty()</code> → erro <code>cgi_ext and cgi_path must be used together</code>) e registra o par com <code>location.addCgi(ext, path)</code>. A diretiva <code>cgi .ext /interp</code> chama <code>addCgi</code> direto, e pode aparecer várias vezes — assim uma location pode ter vários interpretadores (ex.: <code>.py</code> e <code>.sh</code>).</div>
       </div>
 
       <div class="code-block">
-        <div class="code-file">Config.cpp — parseLocationBlock() — trecho allow_methods e return</div>
-        <pre><span class="cmt">// allow_methods aceita 1 ou mais métodos</span>
-<span class="kw">else if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"allow_methods"</span>) {
-    <span class="kw">for</span> (<span class="type">size_t</span> <span class="var">i</span> = <span class="num">1</span>; <span class="var">i</span> &lt; <span class="var">tokens</span>.<span class="fn">size</span>(); ++<span class="var">i</span>)
-        <span class="var">location</span>.<span class="fn">addAllowedMethod</span>(<span class="var">tokens</span>[<span class="var">i</span>]);
+        <div class="code-file">Config.cpp — parseLocationBlock() — fechamento do bloco, allow_methods/cgi_methods e return</div>
+        <pre><span class="kw">if</span> (name == <span class="str">"}"</span> &amp;&amp; tokens.<span class="fn">size</span>() == <span class="num">1</span> &amp;&amp; !hasSemicolon) {
+    <span class="kw">if</span> (location.<span class="fn">getCgiExtension</span>().<span class="fn">empty</span>() != location.<span class="fn">getCgiPath</span>().<span class="fn">empty</span>())
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"cgi_ext and cgi_path must be used together"</span>);
+    <span class="kw">if</span> (!location.<span class="fn">getCgiExtension</span>().<span class="fn">empty</span>())
+        location.<span class="fn">addCgi</span>(location.<span class="fn">getCgiExtension</span>(), location.<span class="fn">getCgiPath</span>());
+    <span class="kw">return</span>;
 }
 
-<span class="cmt">// return 302 https://... — parse do código numérico</span>
-<span class="kw">else if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"return"</span> &amp;&amp; <span class="var">tokens</span>.<span class="fn">size</span>() == <span class="num">3</span>) {
-    <span class="type">std::istringstream</span> <span class="var">issCode</span>(<span class="var">tokens</span>[<span class="num">1</span>]);
+<span class="cmt">// allow_methods e cgi_methods: 1 ou mais métodos, todos validados</span>
+<span class="kw">else if</span> ((name == <span class="str">"allow_methods"</span> || name == <span class="str">"cgi_methods"</span>) &amp;&amp; argc &gt;= <span class="num">1</span>) {
+    <span class="fn">checkDuplicate</span>(<span class="var">seen</span>, <span class="var">name</span>);
+    <span class="kw">for</span> (<span class="type">size_t</span> <span class="var">i</span> = <span class="num">1</span>; <span class="var">i</span> &lt; tokens.<span class="fn">size</span>(); ++<span class="var">i</span>) {
+        <span class="kw">if</span> (!<span class="fn">isHttpMethod</span>(tokens[<span class="var">i</span>]))
+            <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"unsupported method '"</span> + tokens[<span class="var">i</span>] + <span class="str">"'"</span>);
+        <span class="kw">if</span> (name == <span class="str">"allow_methods"</span>)
+            location.<span class="fn">addAllowedMethod</span>(tokens[<span class="var">i</span>]);
+        <span class="kw">else</span>
+            location.<span class="fn">addCgiMethod</span>(tokens[<span class="var">i</span>]);
+    }
+}
+
+<span class="cmt">// return 302 https://... — só códigos de redirect aceitos</span>
+<span class="kw">else if</span> (name == <span class="str">"return"</span> &amp;&amp; argc == <span class="num">2</span>) {
+    <span class="fn">checkDuplicate</span>(<span class="var">seen</span>, <span class="var">name</span>);
     <span class="type">int</span> <span class="var">code</span>;
-    <span class="type">char</span> <span class="var">extra</span>;
-    <span class="kw">if</span> (!(issCode >> <span class="var">code</span>) || issCode.<span class="fn">get</span>(<span class="var">extra</span>))  <span class="cmt">// ver explicação abaixo</span>
-        <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid redirect code: '"</span> + <span class="var">tokens</span>[<span class="num">1</span>] + <span class="str">"'"</span>);
-    <span class="var">location</span>.<span class="fn">setRedirectCode</span>(<span class="var">code</span>);
-    <span class="var">location</span>.<span class="fn">setRedirectUrl</span>(<span class="var">tokens</span>[<span class="num">2</span>]);
+    <span class="kw">if</span> (!<span class="fn">parsePositiveInt</span>(tokens[<span class="num">1</span>], <span class="var">code</span>)
+        || (code != <span class="num">301</span> &amp;&amp; code != <span class="num">302</span> &amp;&amp; code != <span class="num">303</span> &amp;&amp; code != <span class="num">307</span> &amp;&amp; code != <span class="num">308</span>))
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"return code must be 301, 302, 303, 307 or 308"</span>);
+    location.<span class="fn">setRedirectCode</span>(<span class="var">code</span>);
+    location.<span class="fn">setRedirectUrl</span>(tokens[<span class="num">2</span>]);
 }</pre>
       </div>
 
-      <div class="box box-syntax">
-        <strong>O padrão <code>iss &gt;&gt; code</code> + <code>iss.get(extra)</code>:</strong><br><br>
-        <code>iss &gt;&gt; code</code> — tenta ler um int. Se a string começa com letras ou está vazia, falha → a condição <code>!(iss &gt;&gt; code)</code> é true → lança exceção. Isso detecta <code>"abc"</code>, <code>""</code>, <code>"3x2"</code> parcialmente — mas "3x2" seria lido como 3 com sucesso aqui.<br><br>
-        <code>iss.get(extra)</code> — tenta ler mais um caractere após o número. Se conseguir (retorna true), significa que havia algo após os dígitos — <code>"302abc"</code> seria inválido. Se não conseguir (stream no EOF), a string era um número puro. A condição <code>|| iss.get(extra)</code> captura esse caso.
+      <div class="box box-note">
+        <strong>cgi_methods:</strong> sem essa diretiva, <code>runsCgiFor()</code> devolve <code>true</code> para qualquer método permitido. Com ela, só os métodos listados executam o CGI — por exemplo <code>cgi_methods POST</code> em <code>/directory/</code> faz o <code>GET</code> servir o arquivo estático e o <code>POST</code> rodar o <code>cgi_tester</code>.
       </div>
 
-      <div class="box box-warn">
-        Este padrão de validação (iss &gt;&gt; val + iss.get(extra)) aparece em <strong>três lugares</strong> no módulo: <code>parsePort</code>, <code>parseErrorCode</code> e aqui no return. É o idioma padrão C++98 para "converta e garanta que a string inteira é um número".
+      <div class="box box-why">
+        O código do <code>return</code> usa <code>parsePositiveInt()</code> (só dígitos, 1 a 9 caracteres, resultado &gt; 0) e depois confere contra a lista fixa de redirects. Isso rejeita <code>abc</code>, <code>302abc</code>, <code>200</code> e <code>404</code> — não faz sentido redirecionar com 200 ou 404.
       </div>
 
     </div>
@@ -519,33 +600,66 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s4">
   <div class="sec-head">
     <span class="sec-num">04</span>
-    <span class="sec-title">Funções Helper de Parse e Validação</span>
-    <span class="sec-file">Config.cpp — funções estáticas e privadas</span>
+    <span class="sec-title">Helpers de Parse e Validação</span>
+    <span class="sec-file">Config.cpp — funções privadas e estáticas</span>
   </div>
 
-  <!-- parsePort -->
+  <!-- parseListen -->
   <div class="func">
     <div class="func-sig">
-      <span class="kw">static int</span> Config::<span class="name">parsePort</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">value</span>)
+      <span class="type">ListenAddress</span> Config::<span class="name">parseListen</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">value</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">O que faz</div>
+        <div class="func-text">Aceita <code>"8080"</code> ou <code>"host:8080"</code>. Sem host, usa <code>"0.0.0.0"</code> (todas as interfaces). Procura o <strong>último</strong> <code>:</code> com <code>rfind</code>; host vazio (<code>":8080"</code>) é erro. A porta passa por <code>parsePositiveInt()</code> e deve ser <code>&lt;= 65535</code>. O host é <strong>resolvido na hora do parse</strong> com <code>getaddrinfo()</code> (somente IPv4: <code>AF_INET</code>) e o endereço resultante é guardado em <code>address.addr</code>. Se não resolver → <code>cannot resolve host</code>.</div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">ServerConfig.hpp — ListenAddress / Config.cpp — parseListen()</div>
+        <pre><span class="kw">struct</span> <span class="type">ListenAddress</span> {
+    <span class="type">std::string</span> <span class="var">host</span>;     <span class="cmt">// como foi escrito no conf ("0.0.0.0" se omitido)</span>
+    <span class="type">int</span> <span class="var">port</span>;
+    <span class="type">uint32_t</span> <span class="var">addr</span>;       <span class="cmt">// IPv4 já resolvido (s_addr, ordem de rede)</span>
+};
+
+<span class="type">struct addrinfo</span> <span class="var">hints</span>;
+std::<span class="fn">memset</span>(&amp;hints, <span class="num">0</span>, <span class="kw">sizeof</span>(hints));
+hints.ai_family = AF_INET;
+hints.ai_socktype = SOCK_STREAM;
+hints.ai_flags = AI_PASSIVE;
+<span class="type">struct addrinfo</span> *<span class="var">result</span> = NULL;
+<span class="type">int</span> <span class="var">status</span> = <span class="fn">getaddrinfo</span>(address.host.<span class="fn">c_str</span>(), NULL, &amp;hints, &amp;result);
+<span class="kw">if</span> (status != <span class="num">0</span>)
+    <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"cannot resolve host '"</span> + address.host + <span class="str">"': "</span> + <span class="fn">gai_strerror</span>(status));
+address.addr = <span class="kw">reinterpret_cast</span>&lt;<span class="type">struct sockaddr_in</span> *&gt;(result-&gt;ai_addr)-&gt;sin_addr.s_addr;
+<span class="fn">freeaddrinfo</span>(result);</pre>
+      </div>
+      <div class="box box-why">
+        Resolver o host no parse faz o erro aparecer no startup, apontando a linha. Além disso, comparar <code>addr</code> (um número) é mais confiável do que comparar strings: <code>localhost</code> e <code>127.0.0.1</code> resolvem para o mesmo <code>addr</code> e são tratados como o mesmo endereço.
+      </div>
+    </div>
+  </div>
+
+  <!-- parsePositiveInt -->
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">static bool</span> Config::<span class="name">parsePositiveInt</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">value</span>, <span class="type">int</span> &amp;<span class="param">result</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">O que valida</div>
-        <div class="func-text">Converte string para int, verifica que não há caracteres extras (padrão iss+get(extra)), e verifica que está no range 1–65535. TCP tem portas de 0 a 65535 — porta 0 é reservada para o sistema.</div>
+        <div class="func-text">Retorna <code>false</code> se a string for vazia, tiver mais de 9 caracteres (evita overflow de <code>int</code>) ou contiver qualquer coisa fora de <code>0-9</code> (sinal, letras, espaço). Senão converte com <code>istringstream</code> e retorna <code>result &gt; 0</code>. Quem chama decide a mensagem: <code>parseListen</code> ("invalid port"), <code>client_timeout</code> e <code>return</code>.</div>
       </div>
       <div class="code-block">
-        <div class="code-file">Config.cpp — parsePort()</div>
-        <pre><span class="type">std::istringstream</span> <span class="var">iss</span>(<span class="var">value</span>);
-<span class="type">int</span> <span class="var">port</span>;
-<span class="type">char</span> <span class="var">extra</span>;
-<span class="kw">if</span> (!(iss >> <span class="var">port</span>) || iss.<span class="fn">get</span>(<span class="var">extra</span>))          <span class="cmt">// não é número puro</span>
-    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid port: '"</span> + <span class="var">value</span> + <span class="str">"' is not a valid number"</span>);
-<span class="kw">if</span> (<span class="var">port</span> &lt; <span class="num">1</span> || <span class="var">port</span> &gt; <span class="num">65535</span>)                  <span class="cmt">// range TCP válido</span>
-    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid port: "</span> + <span class="var">value</span> + <span class="str">" out of range (1-65535)"</span>);
-<span class="kw">return</span> (<span class="var">port</span>);</pre>
+        <div class="code-file">Config.cpp — parsePositiveInt()</div>
+        <pre><span class="kw">if</span> (value.<span class="fn">empty</span>() || value.<span class="fn">length</span>() &gt; <span class="num">9</span> || value.<span class="fn">find_first_not_of</span>(<span class="str">"0123456789"</span>) != <span class="type">std::string</span>::npos)
+    <span class="kw">return</span> (<span class="kw">false</span>);
+<span class="type">std::istringstream</span> <span class="var">iss</span>(value);
+iss &gt;&gt; result;
+<span class="kw">return</span> (result &gt; <span class="num">0</span>);</pre>
       </div>
       <div class="box box-note">
-        É <code>static</code> porque não precisa acessar atributos da instância — opera só sobre o argumento. Em C++, funções membro estáticas não recebem o ponteiro <code>this</code> implicitamente. Isso também permite chamá-la sem um objeto: <code>Config::parsePort("8080")</code>.
+        Como a função devolve <code>bool</code> e entrega o número por referência (<code>int &amp;result</code>), não precisa de exceção: o chamador testa o retorno. É <code>static</code> porque não usa atributos da instância — opera só sobre os argumentos, sem o ponteiro <code>this</code>.
       </div>
     </div>
   </div>
@@ -558,7 +672,7 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">O que faz — suporte a sufixos K/M/G/T</div>
-        <div class="func-text">Aceita valores como <code>100</code>, <code>200M</code>, <code>1G</code>. Itera manualmente sobre os caracteres para separar a parte numérica da parte de sufixo — porque <code>istringstream</code> pararia nos dígitos sem consumir o sufixo.</div>
+        <div class="func-text">Aceita valores como <code>100</code>, <code>200M</code>, <code>1G</code>. Rejeita vazio, valor negativo (começa com <code>-</code>), ausência de dígitos e sufixo com mais de 1 caractere. Itera manualmente para separar a parte numérica do sufixo — porque <code>istringstream</code> pararia nos dígitos sem consumir o sufixo. Lança <code>std::runtime_error</code>; quem chama (<code>parseServerBlock</code>/<code>parseLocationBlock</code>) captura e relança com <code>error(e.what())</code>, acrescentando o número da linha.</div>
       </div>
       <div class="code-block">
         <div class="code-file">Config.cpp — parseBodySize() — algoritmo</div>
@@ -569,57 +683,118 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <span class="type">std::string</span> <span class="var">numStr</span> = value.<span class="fn">substr</span>(<span class="num">0</span>, <span class="var">i</span>);   <span class="cmt">// parte numérica: "200"</span>
 <span class="type">std::string</span> <span class="var">suffix</span> = value.<span class="fn">substr</span>(<span class="var">i</span>);     <span class="cmt">// sufixo: "M" ou ""</span>
 
-<span class="cmt">// suffix não pode ter mais de 1 caractere</span>
-<span class="kw">if</span> (suffix.<span class="fn">length</span>() > <span class="num">1</span>)
+<span class="kw">if</span> (suffix.<span class="fn">length</span>() &gt; <span class="num">1</span>)
     <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid body size: invalid suffix"</span>);
 
-<span class="cmt">// converte parte numérica</span>
-<span class="type">std::istringstream</span> <span class="var">issNum</span>(<span class="var">numStr</span>);
+<span class="type">std::istringstream</span> <span class="var">issNum</span>(numStr);
 <span class="type">unsigned long</span> <span class="var">num</span>;
-<span class="kw">if</span> (!(issNum >> <span class="var">num</span>)) <span class="kw">throw</span> ...;
+<span class="kw">if</span> (!(issNum &gt;&gt; <span class="var">num</span>)) <span class="kw">throw</span> ...;
+<span class="kw">if</span> (suffix.<span class="fn">empty</span>())
+    <span class="kw">return</span> (<span class="kw">static_cast</span>&lt;<span class="type">size_t</span>&gt;(<span class="var">num</span>));  <span class="cmt">// sem sufixo: bytes</span>
 
-<span class="cmt">// aplica multiplicador via switch</span>
 <span class="type">size_t</span> <span class="var">multiplier</span> = <span class="num">1</span>;
 <span class="kw">switch</span> (suffix[<span class="num">0</span>]) {
     <span class="kw">case</span> <span class="str">'k'</span>: <span class="kw">case</span> <span class="str">'K'</span>: <span class="var">multiplier</span> = <span class="num">1024</span>; <span class="kw">break</span>;
     <span class="kw">case</span> <span class="str">'m'</span>: <span class="kw">case</span> <span class="str">'M'</span>: <span class="var">multiplier</span> = <span class="num">1024</span> * <span class="num">1024</span>; <span class="kw">break</span>;
     <span class="kw">case</span> <span class="str">'g'</span>: <span class="kw">case</span> <span class="str">'G'</span>: <span class="var">multiplier</span> = <span class="num">1024</span> * <span class="num">1024</span> * <span class="num">1024</span>; <span class="kw">break</span>;
     <span class="kw">case</span> <span class="str">'t'</span>: <span class="kw">case</span> <span class="str">'T'</span>: <span class="var">multiplier</span> = <span class="kw">static_cast</span>&lt;<span class="type">size_t</span>&gt;(<span class="num">1024UL</span>*<span class="num">1024</span>*<span class="num">1024</span>*<span class="num">1024</span>); <span class="kw">break</span>;
-    <span class="kw">default</span>: <span class="kw">throw</span> ...;
+    <span class="kw">default</span>: <span class="kw">throw</span> ...;                <span class="cmt">// "unknown suffix"</span>
 }
 <span class="kw">return</span> (<span class="kw">static_cast</span>&lt;<span class="type">size_t</span>&gt;(<span class="var">num</span>) * <span class="var">multiplier</span>);</pre>
       </div>
       <div class="box box-syntax">
-        <code>static_cast&lt;size_t&gt;(1024UL * 1024 * 1024 * 1024)</code> — o sufixo <code>UL</code> em <code>1024UL</code> força o literal para <code>unsigned long</code>. Sem isso, <code>1024 * 1024 * 1024 * 1024</code> seria calculado em <code>int</code> de 32 bits e daria overflow (o valor é 1TB = 2⁴⁰). Com <code>UL</code>, a aritmética ocorre em unsigned long (64 bits em sistemas modernos). O <code>static_cast&lt;size_t&gt;</code> converte para o tipo de retorno sem warning.
+        <code>static_cast&lt;size_t&gt;(1024UL * 1024 * 1024 * 1024)</code> — o sufixo <code>UL</code> em <code>1024UL</code> força o literal para <code>unsigned long</code>. Sem isso, <code>1024 * 1024 * 1024 * 1024</code> seria calculado em <code>int</code> de 32 bits e daria overflow (o valor é 1TB = 2⁴⁰). Com <code>UL</code>, a aritmética ocorre em unsigned long (64 bits em sistemas modernos).
       </div>
       <div class="box box-syntax">
-        <code>switch</code> com <code>case 'k': case 'K':</code> — dois cases consecutivos sem <code>break</code> entre eles fazem fall-through intencional: ambos executam o mesmo código (<code>multiplier = 1024; break;</code>). É a forma idiomática C de "aceitar maiúscula ou minúscula".
+        <code>switch</code> com <code>case 'k': case 'K':</code> — dois cases consecutivos sem <code>break</code> entre eles fazem fall-through intencional: ambos executam o mesmo código. É a forma idiomática de "aceitar maiúscula ou minúscula".
       </div>
     </div>
   </div>
 
+  <!-- parseErrorCode -->
   <div class="func">
     <div class="func-sig">
-      <span class="name">Por que o parser não valida unicidade de porta</span>
+      <span class="kw">static int</span> Config::<span class="name">parseErrorCode</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">value</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">O que o parser permite e por quê</div>
-        <div class="func-text">O <code>Config</code> não impõe nenhuma restrição sobre o número de porta em <code>parseServerBlock</code> — qualquer quantidade de blocos <code>server {}</code> pode declarar o mesmo <code>listen</code>. Isso é deliberado: é o que torna possível configurar virtual hosting por nome, onde duas ou mais <code>server {}</code> compartilham a mesma porta e são diferenciadas apenas pelo <code>server_name</code> contra o header <code>Host</code> da requisição. A unicidade real — um socket por porta — já é garantida pelo próprio <code>bind()</code> do sistema operacional; replicar essa checagem no parser, sem ele ter como distinguir "mesma porta, mesmo nome" de "mesma porta, nome diferente", seria decidir cedo demais com informação de menos.</div>
+        <div class="func-label">O que valida</div>
+        <div class="func-text">Converte o código de uma <code>error_page</code> usando o idioma <code>iss &gt;&gt; code</code> + <code>iss.get(extra)</code>: o <code>&gt;&gt;</code> lê o int; se o <code>get</code> ainda conseguir ler um caractere, sobrou lixo depois dos dígitos (<code>"404abc"</code>) e o valor é inválido. Depois exige o intervalo <code>100–599</code>. Lança <code>std::runtime_error</code>, relançada por <code>parseServerBlock</code> com o número da linha.</div>
       </div>
       <div class="code-block">
-        <div class="code-file">Config.cpp — parseServerBlock(), trecho do listen</div>
-        <pre><span class="kw">else if</span> (<span class="var">tokens</span>[<span class="num">0</span>] == <span class="str">"listen"</span> &amp;&amp; <span class="var">tokens</span>.<span class="fn">size</span>() == <span class="num">2</span>) {
-    <span class="type">int</span> <span class="var">port</span> = <span class="fn">parsePort</span>(<span class="var">tokens</span>[<span class="num">1</span>]);
-    <span class="var">server</span>.<span class="fn">setListenPort</span>(<span class="var">port</span>);
+        <div class="code-file">Config.cpp — parseErrorCode()</div>
+        <pre><span class="type">std::istringstream</span> <span class="var">iss</span>(value);
+<span class="type">int</span> <span class="var">code</span>;
+<span class="type">char</span> <span class="var">extra</span>;
+<span class="kw">if</span> (!(iss &gt;&gt; <span class="var">code</span>) || iss.<span class="fn">get</span>(<span class="var">extra</span>))      <span class="cmt">// não é número puro</span>
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid error code: '"</span> + value + <span class="str">"' is not a valid number"</span>);
+<span class="kw">if</span> (code &lt; <span class="num">100</span> || code &gt; <span class="num">599</span>)
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Invalid error code: "</span> + value + <span class="str">" out of range (100-599)"</span>);
+<span class="kw">return</span> (code);</pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- validateServer -->
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> Config::<span class="name">validateServer</span>(<span class="type">ServerConfig</span> &amp;<span class="param">server</span>, <span class="type">int</span> <span class="param">startLine</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">O que faz — validações do bloco inteiro</div>
+        <div class="func-text">Roda logo depois de cada <code>parseServerBlock()</code>, pois algumas regras só podem ser checadas com o bloco completo. Ela troca temporariamente <code>lineNumber</code> por <code>startLine</code>, então esses erros apontam para a linha do <code>server {</code>. Regras:<br><br>
+        <strong>1.</strong> <code>listen</code> é obrigatório → <code>server without 'listen'</code>.<br>
+        <strong>2.</strong> Cada <code>error_page</code> é <strong>lida do disco agora</strong>: caminho = <code>root do server + path</code>. Se o <code>root</code> está vazio ou o arquivo não abre → <code>cannot read error_page '...'</code>. O conteúdo vai para memória com <code>server.setErrorPageContent(code, content)</code>.<br>
+        <strong>3.</strong> Toda location precisa de um <code>root</code> (o próprio ou o do server), <strong>exceto</strong> se for um redirect (<code>redirectCode != 0</code>) → <code>no 'root' for location '...'</code>.<br>
+        <strong>4.</strong> Só quando <code>cwd</code> está vazio (PWD não validado): se o root é absoluto mas um interpretador CGI é relativo, não há como resolver → <code>relative CGI interpreter with absolute root needs a valid PWD</code>.</div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">Config.cpp — validateServer() — carga das páginas de erro</div>
+        <pre><span class="kw">for</span> (<span class="type">std::map</span>&lt;<span class="type">int</span>, <span class="type">std::string</span>&gt;::<span class="type">const_iterator</span> <span class="var">it</span> = pages.<span class="fn">begin</span>(); <span class="var">it</span> != pages.<span class="fn">end</span>(); ++<span class="var">it</span>) {
+    <span class="type">std::string</span> <span class="var">path</span> = server.<span class="fn">getRoot</span>() + (it-&gt;second[<span class="num">0</span>] == <span class="str">'/'</span> ? <span class="str">""</span> : <span class="str">"/"</span>) + it-&gt;second;
+    <span class="type">std::ifstream</span> <span class="var">page</span>(path.<span class="fn">c_str</span>(), <span class="type">std::ios</span>::in | <span class="type">std::ios</span>::binary);
+    <span class="kw">if</span> (server.<span class="fn">getRoot</span>().<span class="fn">empty</span>() || !page.<span class="fn">is_open</span>())
+        <span class="kw">throw</span> <span class="fn">error</span>(<span class="str">"cannot read error_page '"</span> + it-&gt;second + <span class="str">"'"</span>);
+    <span class="type">std::ostringstream</span> <span class="var">content</span>;
+    content &lt;&lt; page.<span class="fn">rdbuf</span>();                       <span class="cmt">// copia o arquivo inteiro</span>
+    server.<span class="fn">setErrorPageContent</span>(it-&gt;first, content.<span class="fn">str</span>());
 }</pre>
       </div>
+      <div class="box box-why">
+        Ler as páginas de erro no startup tem duas vantagens: um <code>error_page</code> apontando para arquivo inexistente falha cedo, e depois — com o servidor já rodando — servir um erro nunca toca o disco (<code>HttpResponse::setErrorResponse()</code> usa <code>getErrorPageContent(code)</code>, que devolve o conteúdo em memória).
+      </div>
+    </div>
+  </div>
+
+  <!-- validateAll -->
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> Config::<span class="name">validateAll</span>()
+    </div>
+    <div class="func-body">
       <div class="func-section">
-        <div class="func-label">O que acontece quando duas configs pedem a mesma porta sem nenhuma diferenciação possível</div>
-        <div class="func-text">Em <code>WebServ::setupServers()</code>, cada <code>ServerConfig</code> tenta abrir seu próprio socket de listen dentro de um <code>try/catch</code> independente. Se duas configs pedem exatamente a mesma porta sem nenhuma forma de diferenciação, o segundo <code>bind()</code> falha com <code>EADDRINUSE</code>, o erro é capturado e logado, e o programa segue rodando normalmente nas portas que conseguiram abrir — sem crashar.</div>
+        <div class="func-label">O que faz — validações entre servers</div>
+        <div class="func-text">Roda uma vez no fim do <code>load()</code>, com todos os servers já lidos:<br><br>
+        <strong>1.</strong> Nenhum bloco <code>server</code> no arquivo → <code>Config error: no 'server' block</code>.<br>
+        <strong>2.</strong> Compara cada par de endereços <code>listen</code> (de todos os servers) que usam a <strong>mesma porta</strong>:<br>
+        &nbsp;&nbsp;• um é curinga (<code>0.0.0.0</code>) e o outro é um endereço específico → <strong>conflito</strong>: o segundo <code>bind()</code> falharia, então o parser recusa antes;<br>
+        &nbsp;&nbsp;• mesmo endereço e <strong>mesmo <code>server_name</code></strong> em servers diferentes → <code>duplicate server</code>.</div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">Config.cpp — validateAll() — o coração da checagem</div>
+        <pre><span class="kw">if</span> (a[x].port != b[y].port || (i == j &amp;&amp; x == y))
+    <span class="kw">continue</span>;                                   <span class="cmt">// portas diferentes, ou o mesmo listen comparado consigo</span>
+<span class="kw">if</span> (a[x].addr != b[y].addr &amp;&amp; (a[x].addr == <span class="fn">htonl</span>(INADDR_ANY) || b[y].addr == <span class="fn">htonl</span>(INADDR_ANY)))
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Config error: "</span> + <span class="fn">listenKey</span>(a[x]) + <span class="str">" conflicts with "</span> + <span class="fn">listenKey</span>(b[y]));
+<span class="kw">if</span> (i != j &amp;&amp; a[x].addr == b[y].addr &amp;&amp; servers[i].<span class="fn">getServerName</span>() == servers[j].<span class="fn">getServerName</span>())
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Config error: duplicate server for "</span> + <span class="fn">listenKey</span>(a[x]) + ...);</pre>
+      </div>
+      <div class="box box-why">
+        Duas <code>server {}</code> na mesma porta com <code>server_name</code> <strong>diferentes</strong> são válidas — é o virtual hosting por nome (<code>conf/vhosts.conf</code>). O que não faz sentido é o mesmo <code>host:porta</code> com o mesmo nome (<code>conf/duplicate.conf</code>): nenhuma requisição conseguiria distinguir os dois. O parser valida isso no startup em vez de deixar o problema aparecer em tempo de execução.
       </div>
       <div class="box box-flow">
-        O que faz a porta compartilhada funcionar de fato na prática: <code>WebServ::getServerForRequest(req, serverFd)</code> traduz o <code>serverFd</code> (o socket de listen por onde aquele cliente entrou) na porta real via <code>serverSockets</code>, filtra só os <code>ServerConfig</code> que escutam naquela porta, e dentro desse subconjunto escolhe pelo <code>Host</code>/<code>server_name</code> — com fallback pro primeiro server daquela porta se nenhum nome bater. Vale revisar o módulo do <code>WebServ</code> pra ver essa função com detalhe.
+        Na prática da porta compartilhada: <code>WebServ::setupServers()</code> abre <strong>um socket por <code>host:porta</code> distinto</strong> (pula os já abertos) e qualquer falha no <code>bind</code> é fatal. Depois, <code>WebServ::getServerForRequest(req, serverFd)</code> traduz o <code>serverFd</code> no <code>ListenAddress</code> via <code>serverSockets</code>, filtra os <code>ServerConfig</code> que escutam naquele endereço e escolhe pelo header <code>Host</code> (sem a porta, sem diferenciar maiúsculas) contra <code>server_name</code> — com fallback para o primeiro server declarado daquele endereço.
       </div>
     </div>
   </div>
@@ -642,67 +817,92 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">Atributos e valores padrão</div>
-        <div class="func-text">O construtor padrão inicializa todos os atributos na lista de inicialização. Isso é importante em C++ — atributos não inicializados têm valores indeterminados (lixo de memória).</div>
+        <div class="func-text">O construtor padrão inicializa na lista de inicialização os atributos de tipo primitivo e string. Isso é importante em C++ — atributos <code>int</code>/<code>size_t</code> não inicializados têm valores indeterminados (lixo de memória). Containers (<code>listens</code>, <code>errorPages</code>, <code>errorPageContent</code>, <code>locations</code>) já nascem vazios.</div>
       </div>
 
       <div class="code-block">
         <div class="code-file">ServerConfig.cpp — construtor com lista de inicialização</div>
         <pre>ServerConfig::ServerConfig() :
-    <span class="var">listenPort</span>(<span class="num">8080</span>),         <span class="cmt">// porta padrão se não configurado</span>
     <span class="var">serverName</span>(<span class="str">""</span>),           <span class="cmt">// sem nome padrão</span>
     <span class="var">clientMaxBodySize</span>(<span class="num">1048576</span>), <span class="cmt">// 1MB padrão = 1024 * 1024</span>
-    <span class="var">root</span>(<span class="str">""</span>), <span class="var">index</span>(<span class="str">""</span>)
+    <span class="var">root</span>(<span class="str">""</span>), <span class="var">index</span>(<span class="str">""</span>),
+    <span class="var">clientTimeout</span>(<span class="num">60</span>)          <span class="cmt">// segundos de inatividade do cliente</span>
     {}</pre>
       </div>
 
+      <div class="box box-note">
+        Não existe mais porta padrão: o <code>listen</code> é <strong>obrigatório</strong> (<code>validateServer</code> recusa server sem ele). A lista <code>listens</code> começa vazia e é preenchida por <code>addListen()</code> — um server pode escutar em vários endereços.
+      </div>
+
       <div class="box box-syntax">
-        <strong>Lista de inicialização do construtor</strong> (<code>: attr(val), ...</code>) — inicializa os atributos <em>antes</em> do corpo do construtor executar. Para tipos primitivos (<code>int</code>, <code>size_t</code>) é equivalente a uma atribuição no corpo. Para tipos classe (<code>std::string</code>, <code>std::vector</code>) é mais eficiente — evita a construção padrão seguida de atribuição. Em C++, sempre prefira lista de inicialização.
+        <strong>Lista de inicialização do construtor</strong> (<code>: attr(val), ...</code>) — inicializa os atributos <em>antes</em> do corpo do construtor executar. Para tipos primitivos é equivalente a uma atribuição no corpo. Para tipos classe (<code>std::string</code>, <code>std::vector</code>) é mais eficiente — evita a construção padrão seguida de atribuição.
       </div>
 
       <div class="func-section">
         <div class="func-label">Copy constructor e operator=</div>
-        <div class="func-text">Ambos implementados explicitamente. O copy constructor chama o operator= para evitar duplicar a lógica: <code>*this = other</code>. O operator= copia todos os atributos um a um com o guard <code>if (this != &amp;other)</code>.</div>
+        <div class="func-text">Ambos implementados explicitamente. O copy constructor chama o operator= para evitar duplicar a lógica: <code>*this = other</code>. O operator= copia todos os atributos um a um com o guard <code>if (this != &amp;other)</code>. Cópia é necessária: <code>load()</code> faz <code>servers.push_back(server)</code> e <code>parseServerBlock</code> faz <code>server.addLocation(location)</code> — ambos copiam o objeto para dentro do vector.</div>
       </div>
 
       <div class="code-block">
         <div class="code-file">ServerConfig.cpp — operator=</div>
         <pre>ServerConfig &amp;ServerConfig::<span class="kw">operator</span>=(<span class="kw">const</span> ServerConfig &amp;<span class="var">other</span>) {
     <span class="kw">if</span> (<span class="kw">this</span> != &amp;<span class="var">other</span>) {          <span class="cmt">// auto-atribuição: s = s — evita se-destruir antes de copiar</span>
-        <span class="var">listenPort</span> = <span class="var">other</span>.<span class="var">listenPort</span>;
+        <span class="var">listens</span> = <span class="var">other</span>.<span class="var">listens</span>;
         <span class="var">serverName</span> = <span class="var">other</span>.<span class="var">serverName</span>;
-        <span class="var">errorPages</span> = <span class="var">other</span>.<span class="var">errorPages</span>; <span class="cmt">// std::map faz cópia profunda automaticamente</span>
+        <span class="var">errorPages</span> = <span class="var">other</span>.<span class="var">errorPages</span>;         <span class="cmt">// std::map faz cópia profunda automaticamente</span>
+        <span class="var">errorPageContent</span> = <span class="var">other</span>.<span class="var">errorPageContent</span>;
         <span class="var">clientMaxBodySize</span> = <span class="var">other</span>.<span class="var">clientMaxBodySize</span>;
         <span class="var">root</span> = <span class="var">other</span>.<span class="var">root</span>;
         <span class="var">index</span> = <span class="var">other</span>.<span class="var">index</span>;
-        <span class="var">locations</span> = <span class="var">other</span>.<span class="var">locations</span>; <span class="cmt">// vector faz cópia profunda automaticamente</span>
+        <span class="var">locations</span> = <span class="var">other</span>.<span class="var">locations</span>;         <span class="cmt">// vector faz cópia profunda automaticamente</span>
+        <span class="var">clientTimeout</span> = <span class="var">other</span>.<span class="var">clientTimeout</span>;
     }
     <span class="kw">return</span> (*<span class="kw">this</span>);               <span class="cmt">// retorna referência para permitir s1 = s2 = s3</span>
 }</pre>
       </div>
 
       <div class="box box-syntax">
-        <strong>Rule of Three em C++98:</strong> se você define qualquer um dos três — destrutor, copy constructor, operator= — você provavelmente precisa dos três. Aqui todos são definidos porque <code>ServerConfig</code> contém um <code>vector&lt;LocationConfig&gt;</code>. Se o compilador gerasse o copy constructor padrão, ele faria cópia membro a membro — o que funcionaria nesse caso, pois <code>vector</code> já tem seu próprio copy correto. Mas a implementação explícita documenta a intenção.
+        <strong>Rule of Three em C++98:</strong> se você define qualquer um dos três — destrutor, copy constructor, operator= — você provavelmente precisa dos três. Aqui todos são definidos. O copy padrão do compilador também funcionaria (os membros são todos containers/strings com cópia correta), mas a implementação explícita documenta a intenção.
       </div>
 
       <div class="box box-syntax">
-        <strong>Por que <code>return (*this)</code> em operator=?</strong> — o operator= retorna referência para o próprio objeto. Isso permite encadeamento: <code>a = b = c</code> funciona porque <code>b = c</code> retorna <code>b</code>, que é então atribuído a <code>a</code>. Os parênteses em <code>(*this)</code> são estilo — semanticamente equivalente a <code>return *this</code>.
+        <strong>Por que <code>return (*this)</code> em operator=?</strong> — o operator= retorna referência para o próprio objeto. Isso permite encadeamento: <code>a = b = c</code> funciona porque <code>b = c</code> retorna <code>b</code>, que é então atribuído a <code>a</code>.
       </div>
 
       <div class="func-section">
-        <div class="func-label">O atributo errorPages — map&lt;int, string&gt;</div>
-        <div class="func-text">Mapeia código de erro HTTP (ex: 404) para caminho do arquivo de página de erro (ex: "/404.html"). O <code>addErrorPage</code> simplesmente faz <code>errorPages[code] = path</code> — se o mesmo código aparecer duas vezes no conf, o segundo sobrescreve o primeiro (comportamento do map em inserção com chave existente).</div>
+        <div class="func-label">errorPages e errorPageContent — dois mapas</div>
+        <div class="func-text"><code>errorPages</code> (<code>map&lt;int, string&gt;</code>) guarda o que o conf escreveu: código → caminho (ex.: <code>404</code> → <code>"/404.html"</code>). <code>addErrorPage</code> faz <code>errorPages[code] = path</code>, então repetir o mesmo código sobrescreve o anterior. <code>errorPageContent</code> guarda código → <strong>conteúdo do arquivo</strong>, preenchido por <code>validateServer()</code> através de <code>setErrorPageContent()</code>. Quem serve a resposta consulta <code>getErrorPageContent(code)</code>, que devolve um ponteiro para o conteúdo ou <code>NULL</code> se aquele código não tem página customizada.</div>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">findLocation() — o roteamento por prefixo</div>
+        <div class="func-text"><code>const LocationConfig *findLocation(const std::string &amp;path) const</code> escolhe a location para uma URL: o <strong>prefixo mais longo que casa em fronteira de segmento</strong>. Primeiro remove a <code>/</code> final do path pedido e do path da location (exceto se for só <code>"/"</code>). Uma location casa se for prefixo do path <em>e</em> o próximo caractere for <code>/</code> ou o fim da string (ou se a location for <code>"/"</code>). Assim <code>/uploads</code> casa com <code>/uploads/a.txt</code>, mas <strong>não</strong> com <code>/uploads2</code>. Entre as que casam, vence a de path mais comprido. Retorna <code>NULL</code> se nenhuma casar (o <code>HttpResponse::begin()</code> responde 404).</div>
+      </div>
+
+      <div class="code-block">
+        <div class="code-file">ServerConfig.cpp — findLocation() — o teste de casamento</div>
+        <pre><span class="kw">if</span> (searchUri.<span class="fn">compare</span>(<span class="num">0</span>, locPath.<span class="fn">length</span>(), locPath) != <span class="num">0</span>)
+    <span class="kw">continue</span>;                                  <span class="cmt">// não é prefixo</span>
+<span class="kw">if</span> (searchUri.<span class="fn">length</span>() == locPath.<span class="fn">length</span>() || searchUri[locPath.<span class="fn">length</span>()] == <span class="str">'/'</span> || locPath == <span class="str">"/"</span>) {
+    <span class="kw">if</span> (matched == NULL || locPath.<span class="fn">length</span>() &gt; longestMatch) {   <span class="cmt">// fronteira de segmento OK</span>
+        longestMatch = locPath.<span class="fn">length</span>();
+        matched = &amp;locations[<span class="var">i</span>];
+    }
+}</pre>
       </div>
 
       <table class="detail">
         <thead><tr><th>Atributo</th><th>Tipo</th><th>Valor padrão</th><th>Setter</th></tr></thead>
         <tbody>
-          <tr><td>listenPort</td><td>int</td><td>8080</td><td>setListenPort()</td></tr>
+          <tr><td>listens</td><td>vector&lt;ListenAddress&gt;</td><td>vazio (obrigatório ter ≥ 1)</td><td>addListen()</td></tr>
           <tr><td>serverName</td><td>string</td><td>""</td><td>setServerName()</td></tr>
           <tr><td>errorPages</td><td>map&lt;int,string&gt;</td><td>vazio</td><td>addErrorPage()</td></tr>
+          <tr><td>errorPageContent</td><td>map&lt;int,string&gt;</td><td>vazio</td><td>setErrorPageContent()</td></tr>
           <tr><td>clientMaxBodySize</td><td>size_t</td><td>1048576 (1MB)</td><td>setClientMaxBodySize()</td></tr>
           <tr><td>root</td><td>string</td><td>""</td><td>setRoot()</td></tr>
           <tr><td>index</td><td>string</td><td>""</td><td>setIndex()</td></tr>
           <tr><td>locations</td><td>vector&lt;LocationConfig&gt;</td><td>vazio</td><td>addLocation()</td></tr>
+          <tr><td>clientTimeout</td><td>int</td><td>60 (segundos)</td><td>setClientTimeout()</td></tr>
         </tbody>
       </table>
 
@@ -726,7 +926,7 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">Dois construtores</div>
-        <div class="func-text">Tem um construtor padrão (sem args) e um construtor que recebe o path da location. O path é definido uma única vez na construção — não há setter para ele. Isso é intencional: o path identifica a location e não deve mudar depois.</div>
+        <div class="func-text">Tem um construtor padrão (sem args) e um construtor que recebe o path da location. O path é definido uma única vez na construção — não há setter para ele. Isso é intencional: o path identifica a location e não deve mudar depois. Como em <code>ServerConfig</code>, há também copy constructor, <code>operator=</code> e destrutor explícitos.</div>
       </div>
 
       <div class="code-block">
@@ -747,27 +947,34 @@ LocationConfig::LocationConfig(<span class="kw">const</span> <span class="type">
       </div>
 
       <div class="box box-note">
-        <code>clientMaxBodySize</code> começa em <code>0</code> (não em 1MB como no ServerConfig). Isso é intencional: <code>0</code> significa "não configurado nesta location — use o valor do servidor". Em <code>HttpResponse::generateResponse()</code> a lógica é: <code>maxBody = location.clientMaxBodySize &gt; 0 ? location.clientMaxBodySize : server.clientMaxBodySize</code>.
+        <code>clientMaxBodySize</code> começa em <code>0</code> (não em 1MB como no ServerConfig). Isso é intencional: <code>0</code> significa "não configurado nesta location — use o valor do servidor". Em <code>HttpResponse::begin()</code> a lógica é: começa com <code>maxBodySize = serverConfig.getClientMaxBodySize()</code> e, se <code>location-&gt;getClientMaxBodySize() &gt; 0</code>, troca pelo valor da location.
       </div>
 
       <div class="func-section">
-        <div class="func-label">allowedMethods — vector&lt;string&gt; e addAllowedMethod</div>
-        <div class="func-text"><code>addAllowedMethod(method)</code> simplesmente faz <code>allowedMethods.push_back(method)</code>. Não valida se o método é um string HTTP válido — aceita qualquer coisa. A validação acontece depois, em <code>HttpResponse</code>, quando compara o método da requisição com o vetor. Separação de responsabilidades: Config não sabe o que é um método HTTP válido, só armazena o que foi configurado.</div>
+        <div class="func-label">Métodos: allowedMethods, allowsMethod e runsCgiFor</div>
+        <div class="func-text"><code>addAllowedMethod(method)</code> apenas faz <code>push_back</code> — a validação de que o método é <code>GET</code>, <code>POST</code> ou <code>DELETE</code> acontece antes, no parser (<code>isHttpMethod</code>). Em tempo de execução, <code>allowsMethod(method)</code> percorre <code>allowedMethods</code> e diz se o método da requisição é permitido (senão <code>HttpResponse::begin()</code> responde 405 com o header <code>Allow</code>). <code>runsCgiFor(method)</code> consulta <code>cgiMethods</code>: <strong>vazio → true</strong> (todo método permitido roda o CGI); preenchido → só os listados.</div>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">CGI: cgiHandlers e findCgiInterpreter</div>
+        <div class="func-text"><code>cgiHandlers</code> é um <code>map&lt;string, string&gt;</code> extensão → interpretador, alimentado por <code>addCgi()</code> (a partir de <code>cgi_ext</code>/<code>cgi_path</code> e/ou <code>cgi</code>). <code>findCgiInterpreter(fileName)</code> percorre o mapa e devolve o interpretador cuja extensão é <strong>sufixo</strong> do nome do arquivo (e o nome é mais longo que a extensão), ou <code>""</code> se nenhuma casar. Os atributos <code>cgiExtension</code>/<code>cgiPath</code> são só um buffer do par enquanto o bloco é lido.</div>
       </div>
 
       <table class="detail">
         <thead><tr><th>Atributo</th><th>Tipo</th><th>Padrão</th><th>Significado</th></tr></thead>
         <tbody>
           <tr><td>path</td><td>string</td><td>""</td><td>O caminho da rota: "/", "/uploads/", "/cgi-bin/"</td></tr>
-          <tr><td>root</td><td>string</td><td>""</td><td>Diretório físico. Vazio = usa root do servidor</td></tr>
+          <tr><td>root</td><td>string</td><td>""</td><td>Diretório físico (absoluto). Vazio = usa root do servidor</td></tr>
           <tr><td>index</td><td>string</td><td>""</td><td>Arquivo padrão para diretórios</td></tr>
           <tr><td>autoindex</td><td>bool</td><td>false</td><td>Listar diretório se index não existir</td></tr>
           <tr><td>allowedMethods</td><td>vector&lt;string&gt;</td><td>vazio</td><td>GET, POST, DELETE — quais são aceitos</td></tr>
-          <tr><td>cgiExtension</td><td>string</td><td>""</td><td>Ex: ".py" ou ".bla" — gatilho para CGI</td></tr>
-          <tr><td>cgiPath</td><td>string</td><td>""</td><td>Executável do CGI: "/usr/bin/python3"</td></tr>
+          <tr><td>cgiExtension</td><td>string</td><td>""</td><td>Ex: ".py" — metade do par cgi_ext/cgi_path, só enquanto o bloco é lido</td></tr>
+          <tr><td>cgiPath</td><td>string</td><td>""</td><td>Ex: "/usr/bin/python3" — outra metade do par</td></tr>
+          <tr><td>cgiHandlers</td><td>map&lt;string,string&gt;</td><td>vazio</td><td>Extensão → interpretador; é o que de fato decide se há CGI</td></tr>
+          <tr><td>cgiMethods</td><td>vector&lt;string&gt;</td><td>vazio</td><td>Métodos que executam o CGI; vazio = todos os permitidos</td></tr>
           <tr><td>clientMaxBodySize</td><td>size_t</td><td>0</td><td>0 = herda do servidor</td></tr>
-          <tr><td>uploadStore</td><td>string</td><td>""</td><td>Diretório destino para uploads POST</td></tr>
-          <tr><td>redirectCode</td><td>int</td><td>0</td><td>0 = sem redirect. 301 ou 302 = redireciona</td></tr>
+          <tr><td>uploadStore</td><td>string</td><td>""</td><td>Diretório (existente, absoluto) destino para uploads POST</td></tr>
+          <tr><td>redirectCode</td><td>int</td><td>0</td><td>0 = sem redirect. 301, 302, 303, 307 ou 308 = redireciona</td></tr>
           <tr><td>redirectUrl</td><td>string</td><td>""</td><td>URL de destino do redirect</td></tr>
         </tbody>
       </table>
@@ -792,17 +999,21 @@ LocationConfig::LocationConfig(<span class="kw">const</span> <span class="type">
       </div>
 
       <div class="chain">
-        <span class="ch blue">argv[1] = "webserv.conf"</span>
+        <span class="ch blue">argv[1] ou "webserv.conf"</span>
         <span class="arr">→</span>
-        <span class="ch">Config::load()</span>
+        <span class="ch">Config::load(file, cwd)</span>
         <span class="arr">→</span>
-        <span class="ch">stripComment() + tokenize()</span>
+        <span class="ch">nextLine()</span>
         <span class="arr">→</span>
         <span class="ch">parseServerBlock()</span>
         <span class="arr">→</span>
-        <span class="ch">parsePort()</span>
+        <span class="ch">parseListen()</span>
         <span class="arr">→</span>
         <span class="ch">parseLocationBlock()</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">validateServer()</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">validateAll()</span>
         <span class="arr">→</span>
         <span class="ch green">vector&lt;ServerConfig&gt;</span>
         <span class="arr">→</span>
@@ -810,22 +1021,22 @@ LocationConfig::LocationConfig(<span class="kw">const</span> <span class="type">
       </div>
 
       <div class="code-block">
-        <div class="code-file">Resultado em memória após load() do webserv.conf real</div>
+        <div class="code-file">Resultado em memória após load() do webserv.conf real (&lt;cwd&gt; = diretório absoluto do projeto)</div>
         <pre>Config.servers[0]                       <span class="cmt">// bloco server { listen 8080 }</span>
-  .listenPort    = <span class="num">8080</span>
+  .listens[0]    = { host: <span class="str">"0.0.0.0"</span>, port: <span class="num">8080</span>, addr: INADDR_ANY }
   .serverName    = <span class="str">"localhost"</span>
-  .clientMaxBodySize = <span class="num">200000000</span>         <span class="cmt">// 200M do conf</span>
-  .root          = <span class="str">"www"</span>
+  .clientMaxBodySize = <span class="num">200000000</span>         <span class="cmt">// 200000000 bytes do conf</span>
+  .clientTimeout = <span class="num">60</span>                    <span class="cmt">// padrão</span>
+  .root          = <span class="str">"&lt;cwd&gt;/www"</span>             <span class="cmt">// "www" virou absoluto</span>
   .index         = <span class="str">"index.html"</span>
   .errorPages    = { <span class="num">404</span>: <span class="str">"/404.html"</span> }
+  .errorPageContent = { <span class="num">404</span>: <span class="str">"&lt;conteúdo de &lt;cwd&gt;/www/404.html&gt;"</span> }
   .locations[0]                          <span class="cmt">// location / { ... }</span>
     .path        = <span class="str">"/"</span>
     .allowedMethods = [<span class="str">"GET"</span>]
     .autoindex   = <span class="kw">true</span>
-    .root        = <span class="str">"www"</span>
+    .root        = <span class="str">"&lt;cwd&gt;/www"</span>
     .index       = <span class="str">"index.html"</span>
-    .cgiExtension= <span class="str">".bla"</span>
-    .cgiPath     = <span class="str">"./cgi_tester"</span>
   .locations[1]                          <span class="cmt">// location /google { ... }</span>
     .path        = <span class="str">"/google"</span>
     .allowedMethods = [<span class="str">"GET"</span>]
@@ -834,16 +1045,15 @@ LocationConfig::LocationConfig(<span class="kw">const</span> <span class="type">
   .locations[2]                          <span class="cmt">// location /cgi-bin/ { ... }</span>
     .path        = <span class="str">"/cgi-bin/"</span>
     .allowedMethods = [<span class="str">"GET"</span>, <span class="str">"POST"</span>]
-    .root        = <span class="str">"www/cgi-bin"</span>
-    .cgiExtension= <span class="str">".py"</span>
-    .cgiPath     = <span class="str">"/usr/bin/python3"</span>
+    .root        = <span class="str">"&lt;cwd&gt;/www/cgi-bin"</span>
+    .cgiHandlers = { <span class="str">".py"</span>: <span class="str">"/usr/bin/python3"</span>, <span class="str">".sh"</span>: <span class="str">"/bin/sh"</span> }
   .locations[3]                          <span class="cmt">// location /directory/ { ... }</span>
     .path        = <span class="str">"/directory/"</span>
     .allowedMethods = [<span class="str">"GET"</span>, <span class="str">"POST"</span>]
-    .root        = <span class="str">"YoupiBanane"</span>
+    .root        = <span class="str">"&lt;cwd&gt;/YoupiBanane"</span>
     .index       = <span class="str">"youpi.bad_extension"</span>
-    .cgiExtension= <span class="str">".bla"</span>
-    .cgiPath     = <span class="str">"./cgi_tester"</span>
+    .cgiHandlers = { <span class="str">".bla"</span>: <span class="str">"&lt;cwd&gt;/cgi_tester"</span> }
+    .cgiMethods  = [<span class="str">"POST"</span>]               <span class="cmt">// GET serve arquivo, POST roda o CGI</span>
   .locations[4]                          <span class="cmt">// location /post_body { ... }</span>
     .path        = <span class="str">"/post_body"</span>
     .allowedMethods = [<span class="str">"POST"</span>]
@@ -851,23 +1061,23 @@ LocationConfig::LocationConfig(<span class="kw">const</span> <span class="type">
   .locations[5]                          <span class="cmt">// location /uploads/ { ... }</span>
     .path        = <span class="str">"/uploads/"</span>
     .allowedMethods = [<span class="str">"GET"</span>, <span class="str">"POST"</span>, <span class="str">"DELETE"</span>]
-    .root        = <span class="str">"www/uploads"</span>
-    .uploadStore = <span class="str">"www/uploads"</span>
+    .root        = <span class="str">"&lt;cwd&gt;/www/uploads"</span>
+    .uploadStore = <span class="str">"&lt;cwd&gt;/www/uploads"</span>   <span class="cmt">// diretório precisa existir</span>
     .autoindex   = <span class="kw">true</span>
 
 Config.servers[1]                       <span class="cmt">// bloco server { listen 8081 }</span>
-  .listenPort    = <span class="num">8081</span>
+  .listens[0]    = { host: <span class="str">"0.0.0.0"</span>, port: <span class="num">8081</span>, addr: INADDR_ANY }
   .clientMaxBodySize = <span class="num">100000000</span>
-  .locations[0]  <span class="cmt">// location / { allow_methods GET autoindex on }</span>
-  .locations[1]  <span class="cmt">// location /files { allow_methods GET POST }</span></pre>
+  .locations[0]  <span class="cmt">// location / { allow_methods GET; autoindex on; }</span>
+  .locations[1]  <span class="cmt">// location /files { allow_methods GET POST; }</span></pre>
       </div>
 
       <div class="box box-flow">
-        <strong>Quem usa esse resultado depois:</strong> o <code>WebServ</code> guarda uma referência <code>Config &amp;config</code>. Em <code>setupServers()</code> itera sobre <code>config.getServers()</code> para criar um socket de listen por porta. Em <code>getServerForRequest(req, serverFd)</code>, primeiro filtra os <code>ServerConfig</code> que escutam na porta real por onde aquele cliente entrou (via <code>serverFd</code> → <code>serverSockets</code>), e só dentro desse subconjunto desempata pelo header <code>Host</code> contra <code>server_name</code>. Em <code>handleClientRead()</code>, passa o ServerConfig correto para <code>HttpResponse::generateResponse()</code> que usa as locations para rotear a requisição.
+        <strong>Quem usa esse resultado depois:</strong> o <code>WebServ</code> guarda uma referência <code>Config &amp;config</code>. Em <code>setupServers()</code> itera sobre <code>config.getServers()</code> e abre um socket de listen por <code>host:porta</code> distinto (usando <code>listens[j].addr</code> e <code>listens[j].port</code>). Em <code>getServerForRequest(req, serverFd)</code> escolhe o <code>ServerConfig</code> pelo endereço do socket e pelo header <code>Host</code>. Em <code>onHeadersComplete()</code> o server escolhido é passado para <code>HttpResponse::begin()</code>, que chama <code>findLocation()</code> para rotear a requisição. O timeout de inatividade de cada cliente vem de <code>getClientTimeout()</code>.
       </div>
 
       <div class="box box-warn">
-        O módulo Config <strong>não persiste</strong> depois do startup — os objetos <code>ServerConfig</code> e <code>LocationConfig</code> ficam vivos durante toda a execução do servidor porque <code>WebServ</code> guarda referência ao <code>Config</code> que por sua vez mantém o <code>vector&lt;ServerConfig&gt;</code> em memória. Modificar o conf em disco enquanto o servidor está rodando não tem efeito — seria necessário reiniciar.
+        O módulo Config <strong>não persiste</strong> depois do startup — os objetos <code>ServerConfig</code> e <code>LocationConfig</code> ficam vivos durante toda a execução do servidor porque <code>WebServ</code> guarda referência ao <code>Config</code> que por sua vez mantém o <code>vector&lt;ServerConfig&gt;</code> em memória. Modificar o conf (ou as páginas de erro) em disco enquanto o servidor está rodando não tem efeito — seria necessário reiniciar.
       </div>
 
     </div>

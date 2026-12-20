@@ -1,6 +1,6 @@
 NAME = webserv
 CXX = c++
-CXXFLAGS = -Wall -Wextra -Werror -std=c++98 -Iincludes
+CXXFLAGS = -Wall -Wextra -Werror -std=c++98 -Iincludes -MMD -MP
 
 SRC_DIR = srcs
 OBJ_DIR = obj
@@ -17,9 +17,11 @@ SRCS = $(SRC_DIR)/main.cpp \
        $(SRC_DIR)/server/Client.cpp \
        $(SRC_DIR)/server/SocketUtils.cpp \
        $(SRC_DIR)/server/WebServ.cpp \
+       $(SRC_DIR)/server/FileQueue.cpp \
        $(SRC_DIR)/http/HttpRequest.cpp \
        $(SRC_DIR)/http/HttpResponse.cpp \
-       $(SRC_DIR)/http/CgiHandler.cpp
+       $(SRC_DIR)/http/CgiHandler.cpp \
+       $(SRC_DIR)/http/Multipart.cpp
 
 OBJS = $(SRCS:$(SRC_DIR)/%.cpp=$(OBJ_DIR)/%.o)
 
@@ -50,5 +52,7 @@ fclean: clean
 	@echo "\033[0;32mDone!\033[0m"
 
 re: fclean all
+
+-include $(OBJS:.o=.d)
 
 .PHONY: all clean fclean re

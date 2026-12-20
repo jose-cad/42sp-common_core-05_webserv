@@ -119,16 +119,19 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 </head>
 <body>
 
+
 <div class="header">
   <div class="header-inner">
     <div class="header-tag">Módulo 02 · Webserv</div>
     <h1>Módulo <span>HTTP</span></h1>
-    <p class="header-desc">Guia profundo — HttpRequest, HttpResponse e CgiHandler. Cada função, cada decisão técnica, cada sintaxe C++98, fluxo completo de entrada e saída.</p>
+    <p class="header-desc">Guia profundo — HttpRequest, HttpResponse (begin/finish), MultipartParser e CgiHandler. Cada função, cada decisão técnica, cada sintaxe C++98, fluxo completo de entrada e saída.</p>
     <div class="header-files">
       <span class="hf">HttpRequest.hpp</span>
       <span class="hf">HttpRequest.cpp</span>
       <span class="hf">HttpResponse.hpp</span>
       <span class="hf">HttpResponse.cpp</span>
+      <span class="hf">Multipart.hpp</span>
+      <span class="hf">Multipart.cpp</span>
       <span class="hf">CgiHandler.hpp</span>
       <span class="hf">CgiHandler.cpp</span>
     </div>
@@ -137,16 +140,20 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
 <nav class="nav">
   <a href="#s0">Visão Geral</a>
-  <a href="#s1">HttpRequest — construtor</a>
-  <a href="#s2">HttpRequest — chunked</a>
-  <a href="#s3">HttpRequest — parseRequestLine</a>
-  <a href="#s4">HttpRequest — parseHeader & getCookie</a>
-  <a href="#s5">HttpResponse — generateResponse</a>
-  <a href="#s6">HttpResponse — handlers GET/POST/DELETE</a>
-  <a href="#s7">HttpResponse — buildHeader & sessões</a>
-  <a href="#s8">CgiHandler — buildEnvp & startCgi</a>
-  <a href="#s9">CgiHandler — finishCgi</a>
-  <a href="#s10">Fluxo completo</a>
+  <a href="#s1">HttpRequest — construtor &amp; errorCode</a>
+  <a href="#s2">O body (Client)</a>
+  <a href="#s3">HttpRequest — parseRequestLine &amp; parseHeader</a>
+  <a href="#s4">HttpRequest — getHeader &amp; getCookie</a>
+  <a href="#s5">HttpResponse — begin / finish</a>
+  <a href="#s6">begin() — a cascata de decisões</a>
+  <a href="#s7">GET, autoindex &amp; MIME</a>
+  <a href="#s8">MultipartParser</a>
+  <a href="#s9">Upload — UploadSink</a>
+  <a href="#s10">DELETE</a>
+  <a href="#s11">Resposta, erros &amp; sessões</a>
+  <a href="#s12">CgiHandler — buildEnvp &amp; startCgi</a>
+  <a href="#s13">CgiHandler — applyHeaders</a>
+  <a href="#s14">Fluxo completo</a>
 </nav>
 
 <div class="page">
@@ -154,11 +161,12 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <!-- ══════════════════════════════ -->
 <div class="section" id="s0">
   <div class="overview">
-    <h2>// O que este módulo faz e quem são suas 3 classes</h2>
-    <p><strong style="color:#90e0a8">HttpRequest</strong> — recebe o texto cru da requisição HTTP (já completo, acumulado pelo Client) e o parseia em estrutura de dados: método, URI, versão, headers (map), body. É construído uma única vez por requisição e lido por HttpResponse e CgiHandler.</p>
-    <p><strong style="color:#90e0a8">HttpResponse</strong> — recebe o HttpRequest e o ServerConfig, toma todas as decisões de roteamento (qual location casa, qual método, CGI ou arquivo, redirect) e gera a resposta. É o maior arquivo do módulo e o cérebro do servidor.</p>
-    <p><strong style="color:#90e0a8">CgiHandler</strong> — classe utilitária estática. Não guarda estado. É chamada pelo WebServ quando HttpResponse sinaliza que uma requisição precisa de CGI. Faz fork+pipe+execve e depois parseia a saída do processo filho.</p>
-    <p>Fluxo: <strong>WebServ</strong> cria um <strong>HttpRequest</strong>, passa para <strong>HttpResponse::generateResponse()</strong>. Se needsCgi → <strong>WebServ</strong> chama <strong>CgiHandler::startCgi()</strong>. Quando CGI termina → <strong>WebServ</strong> chama <strong>CgiHandler::finishCgi()</strong>.</p>
+    <h2>// O que este módulo faz e quem são suas peças</h2>
+    <p><strong style="color:#90e0a8">HttpRequest</strong> — parseia só a <em>request line</em> e os headers (o texto até o <code>\r\n\r\n</code>). Não guarda body: o corpo da requisição nunca passa por ela. Cada erro de parse vira um <code>errorCode</code> HTTP (400, 414, 505...) que o WebServ devolve ao cliente.</p>
+    <p><strong style="color:#90e0a8">HttpResponse</strong> — trabalha em duas fases. <code>begin()</code> roda assim que os headers chegam: faz todo o roteamento (sessões, location, redirect, método, limite de body, CGI, GET/DELETE/POST) e devolve um <code>BodyAction</code> dizendo o que fazer com o body que ainda vem pela rede. <code>finish()</code> roda quando o body terminou de chegar e fecha a resposta.</p>
+    <p><strong style="color:#90e0a8">MultipartParser</strong> (+ a interface <strong style="color:#90e0a8">MultipartSink</strong>) — parser incremental de <code>multipart/form-data</code>: recebe o body em blocos de qualquer tamanho e entrega cada arquivo a um sink. O sink concreto, <code>UploadSink</code>, é uma classe local de <code>HttpResponse.cpp</code> que grava via <code>FileQueue</code>.</p>
+    <p><strong style="color:#90e0a8">CgiHandler</strong> — classe utilitária estática, sem estado. Monta o ambiente CGI, faz fork+pipe+execve (<code>startCgi</code>) e interpreta os headers que o script escreve (<code>findHeaderEnd</code>, <code>applyHeaders</code>). Quem lê a saída do script e monta a resposta final é o <code>WebServ</code>.</p>
+    <p>Fluxo: <strong>WebServ::onHeadersComplete()</strong> cria o <strong>HttpRequest</strong> e chama <strong>HttpResponse::begin()</strong>. Conforme o <code>BodyAction</code>, o body que chega vai para o upload (<code>feedUpload</code>), para um arquivo temporário (CGI), para um buffer pequeno (<code>bodyHead</code>) ou é descartado. Em <strong>WebServ::progress()</strong>, com o body completo e gravado: <strong>HttpResponse::finish()</strong> ou <strong>CgiHandler::startCgi()</strong>. Quando o CGI termina, <strong>WebServ::finishCgi()</strong> usa <strong>CgiHandler::applyHeaders()</strong>.</p>
   </div>
 </div>
 
@@ -166,7 +174,7 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s1">
   <div class="sec-head">
     <span class="sec-num">01</span>
-    <span class="sec-title">HttpRequest — o construtor e o parse do body</span>
+    <span class="sec-title">HttpRequest — o construtor e o errorCode</span>
     <span class="sec-file">HttpRequest.cpp</span>
   </div>
 
@@ -178,72 +186,58 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">Recebe de quem / quando</div>
-        <div class="func-text">Chamado em <code>WebServ::handleClientRead()</code> quando <code>client->isRequestComplete()</code> retorna true. Recebe a string crua completa — headers + body — já acumulada no <code>requestBuffer</code> do Client. A partir desse momento o Client não precisa mais do buffer de rede, só da estrutura parseada.</div>
+        <div class="func-text">Chamado em <code>WebServ::onHeadersComplete()</code>, com o <code>headerBuffer</code> do Client — o que foi acumulado até o <code>\r\n\r\n</code> (o resto dos bytes que já chegaram junto é o começo do body e é tratado à parte). O construtor não lança exceção: o resultado da análise fica em <code>errorCode</code>, consultado por <code>isValid()</code> (<code>errorCode == 0</code>) e <code>getErrorCode()</code>.</div>
       </div>
 
       <div class="func-section">
-        <div class="func-label">Primeira decisão — separar headers do body</div>
-        <div class="func-text">Busca <code>\r\n\r\n</code> com <code>rawData.find()</code>. Esse é o separador definido pelo RFC HTTP — uma linha em branco entre os headers e o body. Tudo antes é <code>headerPart</code>, tudo depois é <code>rawBody</code>. Se não encontrar <code>\r\n\r\n</code>, trata tudo como header (requisição sem body).</div>
+        <div class="func-label">errorCode no lugar de um bool</div>
+        <div class="func-text">O atributo começa em <code>400</code> — padrão pessimista: a requisição é inválida até que <code>parseRequestLine()</code> prove o contrário e zere o código. Se a request line falha, o loop de headers nem roda (<code>while (errorCode == 0 &amp;&amp; ...)</code>). Se um header falha, o loop para na hora. Por fim, uma requisição <code>HTTP/1.1</code> sem header <code>Host</code> vira 400.</div>
       </div>
 
-      <div class="func-section">
-        <div class="func-label">Segunda decisão — como tratar o rawBody</div>
-        <div class="func-text">Verifica se o headerPart contém <code>Transfer-Encoding: chunked</code> (case-insensitive — testa dois casos). Se sim → <code>body = decodeChunkedBody(rawBody)</code>. Se não → procura <code>Content-Length</code> (também case-insensitive, três variantes) e corta o rawBody no tamanho exato. Isso é necessário porque o TCP pode ter entregue bytes a mais ao final do buffer.</div>
-      </div>
+      <table class="detail">
+        <thead><tr><th>errorCode</th><th>Quando</th><th>Onde</th></tr></thead>
+        <tbody>
+          <tr><td>400</td><td>request line malformada, método fora de A-Z, URI sem <code>/</code> inicial, versão fora do formato <code>HTTP/d.d</code>, <code>%XX</code> inválido ou <code>%00</code> no path</td><td>parseRequestLine()</td></tr>
+          <tr><td>414</td><td>target (URI) maior que <code>MAX_TARGET</code> = 8192</td><td>parseRequestLine()</td></tr>
+          <tr><td>505</td><td>versão bem formada que não é <code>HTTP/1.0</code> nem <code>HTTP/1.1</code></td><td>parseRequestLine()</td></tr>
+          <tr><td>400</td><td>linha de header sem <code>:</code>, sem nome, ou com espaço antes do <code>:</code></td><td>parseHeader()</td></tr>
+          <tr><td>400</td><td><code>Content-Length</code> ou <code>Host</code> duplicado com valores diferentes</td><td>parseHeader()</td></tr>
+          <tr><td>400</td><td><code>HTTP/1.1</code> sem <code>Host</code></td><td>construtor</td></tr>
+        </tbody>
+      </table>
 
-      <div class="func-section">
-        <div class="func-label">Terceira decisão — parsear o headerPart linha a linha</div>
-        <div class="func-text">Cria um <code>istringstream</code> sobre o headerPart. Lê a primeira linha com <code>getline</code> → <code>parseRequestLine()</code>. Lê cada linha seguinte → <code>parseHeader()</code>. Antes de passar para cada parser, remove o <code>\r</code> do final da linha se existir — porque <code>getline</code> para no <code>\n</code> mas deixa o <code>\r</code> que precede ele no HTTP.</div>
-      </div>
-
-      <div class="code-block">
-        <div class="code-file">HttpRequest.cpp — construtor — estrutura principal</div>
-        <pre><span class="type">size_t</span> <span class="var">headerEnd</span> = rawData.<span class="fn">find</span>(<span class="str">"\r\n\r\n"</span>);
-<span class="type">std::string</span> <span class="var">headerPart</span>;
-<span class="kw">if</span> (<span class="var">headerEnd</span> != <span class="type">std::string</span>::npos) {
-    <span class="var">headerPart</span> = rawData.<span class="fn">substr</span>(<span class="num">0</span>, <span class="var">headerEnd</span>);
-    <span class="type">std::string</span> <span class="var">rawBody</span> = rawData.<span class="fn">substr</span>(<span class="var">headerEnd</span> + <span class="num">4</span>); <span class="cmt">// +4 pula os 4 chars de \r\n\r\n</span>
-
-    <span class="kw">bool</span> <span class="var">isChunked</span> = (headerPart.<span class="fn">find</span>(<span class="str">"Transfer-Encoding: chunked"</span>) != <span class="type">std::string</span>::npos)
-                 || (headerPart.<span class="fn">find</span>(<span class="str">"transfer-encoding: chunked"</span>) != <span class="type">std::string</span>::npos);
-    <span class="kw">if</span> (<span class="var">isChunked</span>)
-        <span class="var">body</span> = <span class="fn">decodeChunkedBody</span>(<span class="var">rawBody</span>);
-    <span class="kw">else</span> {
-        <span class="cmt">// extrai Content-Length com trim de espaços</span>
-        <span class="kw">if</span> (<span class="var">contentLength</span> > <span class="num">0</span> && <span class="var">contentLength</span> <= rawBody.<span class="fn">length</span>())
-            <span class="var">body</span> = rawBody.<span class="fn">substr</span>(<span class="num">0</span>, <span class="var">contentLength</span>);
-        <span class="kw">else</span>
-            <span class="var">body</span> = rawBody; <span class="cmt">// sem Content-Length: usa o rawBody inteiro</span>
-    }
-}
+<div class="code-block">
+        <div class="code-file">HttpRequest.cpp — construtor</div>
+        <pre>errorCode = <span class="num">400</span>;                       <span class="cmt">// pessimista: inválido até provar o contrário</span>
+<span class="type">size_t</span> headerEnd = rawData.<span class="fn">find</span>(<span class="str">"\r\n\r\n"</span>);
+<span class="type">std</span>::<span class="type">string</span> headerPart;
+<span class="kw">if</span> (headerEnd != <span class="type">std</span>::<span class="type">string</span>::npos)
+    headerPart = rawData.<span class="fn">substr</span>(<span class="num">0</span>, headerEnd);
 <span class="kw">else</span>
-    <span class="var">headerPart</span> = rawData; <span class="cmt">// sem \r\n\r\n: tudo é header, body é ""</span>
+    headerPart = rawData;
 
-<span class="cmt">// parseia linha a linha via istringstream</span>
-<span class="type">std::istringstream</span> <span class="var">stream</span>(<span class="var">headerPart</span>);
-<span class="type">std::string</span> <span class="var">line</span>;
-<span class="kw">if</span> (<span class="type">std::getline</span>(<span class="var">stream</span>, <span class="var">line</span>)) {
-    <span class="kw">if</span> (!line.<span class="fn">empty</span>() && line[line.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'\r'</span>)
-        line.<span class="fn">erase</span>(line.<span class="fn">length</span>() - <span class="num">1</span>); <span class="cmt">// remove o \r antes do \n</span>
+<span class="type">std</span>::<span class="type">istringstream</span> <span class="fn">stream</span>(headerPart);
+<span class="type">std</span>::<span class="type">string</span> line;
+<span class="kw">if</span> (<span class="type">std</span>::<span class="fn">getline</span>(stream, line)) {
+    <span class="kw">if</span> (!line.<span class="fn">empty</span>() &amp;&amp; line[line.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'\r'</span>)
+        line.<span class="fn">erase</span>(line.<span class="fn">length</span>() - <span class="num">1</span>);   <span class="cmt">// getline deixa o \r que precede o \n</span>
     <span class="fn">parseRequestLine</span>(line);
 }
-<span class="kw">while</span> (<span class="type">std::getline</span>(<span class="var">stream</span>, <span class="var">line</span>)) {
-    <span class="kw">if</span> (!line.<span class="fn">empty</span>() && line[line.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'\r'</span>)
+<span class="kw">while</span> (errorCode == <span class="num">0</span> &amp;&amp; <span class="type">std</span>::<span class="fn">getline</span>(stream, line)) {
+    <span class="kw">if</span> (!line.<span class="fn">empty</span>() &amp;&amp; line[line.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'\r'</span>)
         line.<span class="fn">erase</span>(line.<span class="fn">length</span>() - <span class="num">1</span>);
     <span class="fn">parseHeader</span>(line);
-}</pre>
+}
+<span class="kw">if</span> (errorCode == <span class="num">0</span> &amp;&amp; version == <span class="str">"HTTP/1.1"</span> &amp;&amp; !<span class="fn">hasHeader</span>(<span class="str">"host"</span>))
+    errorCode = <span class="num">400</span>;</pre>
       </div>
 
       <div class="box box-syntax">
-        <strong>Por que <code>rawData.substr(headerEnd + 4)</code>?</strong> — <code>headerEnd</code> é a posição do primeiro <code>\r</code> de <code>\r\n\r\n</code>. Esses 4 bytes (<code>\r</code><code>\n</code><code>\r</code><code>\n</code>) são o separador e não pertencem nem ao header nem ao body. Pular exatamente 4 posiciona o cursor no primeiro byte do body.
+        <strong>Remoção do <code>\r</code> final:</strong> o HTTP usa <code>\r\n</code> como terminador de linha. <code>std::getline</code> quebra no <code>\n</code> mas deixa o <code>\r</code> na string. Sem a remoção, cada header teria um <code>\r</code> no final e o valor ficaria sujo.
       </div>
 
-      <div class="box box-syntax">
-        <strong>Remoção do <code>\r</code> final:</strong> o HTTP usa <code>\r\n</code> como terminador de linha. <code>std::getline</code> quebra no <code>\n</code> mas deixa o <code>\r</code> na string. Sem a remoção, cada header teria um <code>\r</code> no final: <code>"Content-Type: text/html\r"</code> — causaria falha no <code>headers.find()</code> mais tarde. O idioma <code>line[line.length()-1] == '\r'</code> é a verificação antes do erase.
-      </div>
-
-      <div class="box box-note">
-        <strong>Content-Length — 3 variantes de case:</strong> o código busca <code>"Content-Length: "</code>, <code>"Content-length: "</code> e <code>"content-length: "</code>. Isso porque o RFC HTTP diz que header names são case-insensitive, mas o servidor armazena exatamente como recebeu. Clientes diferentes podem usar cases diferentes.
+      <div class="box box-why">
+        Separar "o que é erro de parse" em códigos distintos (400, 414, 505) permite que o WebServ responda com o status certo sem reanalisar nada: <code>respondError(client, client.request-&gt;getErrorCode())</code>. Com um <code>bool valid</code> só seria possível devolver 400 para tudo.
       </div>
 
     </div>
@@ -254,67 +248,53 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s2">
   <div class="sec-head">
     <span class="sec-num">02</span>
-    <span class="sec-title">HttpRequest — decodeChunkedBody()</span>
-    <span class="sec-file">HttpRequest.cpp — função estática local</span>
+    <span class="sec-title">O body não está mais no HttpRequest</span>
+    <span class="sec-file">Client.cpp · WebServ.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">static</span> <span class="type">std::string</span> <span class="name">decodeChunkedBody</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">raw</span>)
+      <span class="name">Client::decodeBody</span> / <span class="name">Client::decodeChunked</span> / <span class="name">WebServ::onHeadersComplete</span>
     </div>
     <div class="func-body">
 
       <div class="func-section">
-        <div class="func-label">O que é chunked transfer encoding</div>
-        <div class="func-text">Quando o cliente não sabe o tamanho total do body antecipadamente, ele envia em "chunks". Cada chunk começa com o tamanho em hexadecimal numa linha, seguido pelo dado, seguido por <code>\r\n</code>. O body termina com um chunk de tamanho <code>0</code>. Exemplo: <code>5\r\nHello\r\n3\r\nbye\r\n0\r\n\r\n</code> → "Hellobye".</div>
+        <div class="func-label">Por que o body saiu do HttpRequest</div>
+        <div class="func-text">O HttpRequest guardar o body inteiro em RAM obrigava o servidor a esperar a requisição completa antes de decidir qualquer coisa — um upload de centenas de MB ficaria todo na memória. Agora a decisão (<code>begin()</code>) sai assim que os headers chegam, e o body é consumido em blocos, conforme o <code>recv()</code> entrega, indo direto para o destino (arquivo, parser de upload, buffer pequeno ou lixo).</div>
       </div>
 
       <div class="func-section">
-        <div class="func-label">O algoritmo — loop de desempacotamento</div>
-        <div class="func-text"><strong>1.</strong> Encontra o fim da linha de tamanho com <code>find("\r\n", pos)</code>.<br>
-        <strong>2.</strong> Extrai a string hex (<code>substr(pos, lineEnd - pos)</code>). Remove extensões opcionais após <code>;</code> (chunk extensions são raras mas RFC-válidas).<br>
-        <strong>3.</strong> Converte hex para número com <code>istringstream + std::hex</code>. Se chunkSize == 0 → encerra o loop.<br>
-        <strong>4.</strong> Avança pos para depois do <code>\r\n</code>, copia exatamente <code>chunkSize</code> bytes para <code>decoded</code> com <code>append(raw, pos, chunkSize)</code>.<br>
-        <strong>5.</strong> Avança pos sobre o dado + o <code>\r\n</code> que vem depois do chunk.</div>
+        <div class="func-label">Framing — como o servidor sabe onde o body termina</div>
+        <div class="func-text">Em <code>WebServ::onHeadersComplete()</code>, logo depois de construir o HttpRequest: se existe <code>Transfer-Encoding</code>, só <code>chunked</code> é aceito (qualquer outro valor → 501) e <code>Transfer-Encoding</code> vence <code>Content-Length</code>. Senão, <code>Content-Length</code> precisa ser só dígitos, até 18 caracteres (senão 400) e vira <code>client.contentLength</code>. Um body acima do limite da location também é cortado em <code>consumeBody()</code> com 413 (necessário para chunked, que não declara tamanho de antemão).</div>
       </div>
 
-      <div class="code-block">
-        <div class="code-file">HttpRequest.cpp — decodeChunkedBody()</div>
-        <pre><span class="type">std::string</span> <span class="var">decoded</span>;
-<span class="type">size_t</span> <span class="var">pos</span> = <span class="num">0</span>;
-<span class="kw">while</span> (<span class="var">pos</span> < raw.<span class="fn">length</span>()) {
-    <span class="type">size_t</span> <span class="var">lineEnd</span> = raw.<span class="fn">find</span>(<span class="str">"\r\n"</span>, <span class="var">pos</span>);
-    <span class="kw">if</span> (<span class="var">lineEnd</span> == <span class="type">std::string</span>::npos) <span class="kw">break</span>; <span class="cmt">// dado incompleto</span>
-
-    <span class="type">std::string</span> <span class="var">hexSize</span> = raw.<span class="fn">substr</span>(<span class="var">pos</span>, <span class="var">lineEnd</span> - <span class="var">pos</span>);
-    <span class="type">size_t</span> <span class="var">semiPos</span> = hexSize.<span class="fn">find</span>(<span class="str">';'</span>);
-    <span class="kw">if</span> (<span class="var">semiPos</span> != <span class="type">std::string</span>::npos)
-        <span class="var">hexSize</span> = hexSize.<span class="fn">substr</span>(<span class="num">0</span>, <span class="var">semiPos</span>); <span class="cmt">// remove chunk extensions</span>
-
-    <span class="type">std::istringstream</span> <span class="var">hexStream</span>(<span class="var">hexSize</span>);
-    <span class="type">unsigned long</span> <span class="var">chunkSize</span>;
-    <span class="kw">if</span> (!(hexStream >> <span class="type">std::hex</span> >> <span class="var">chunkSize</span>) || !hexStream.<span class="fn">eof</span>()) <span class="kw">break</span>; <span class="cmt">// hex inválido</span>
-    <span class="kw">if</span> (<span class="var">chunkSize</span> == <span class="num">0</span>) <span class="kw">break</span>;                           <span class="cmt">// chunk final</span>
-
-    <span class="var">pos</span> = <span class="var">lineEnd</span> + <span class="num">2</span>;                                  <span class="cmt">// pula o \r\n do tamanho</span>
-    <span class="kw">if</span> (<span class="var">pos</span> + <span class="var">chunkSize</span> > raw.<span class="fn">length</span>()) <span class="kw">break</span>;          <span class="cmt">// dado incompleto</span>
-    <span class="var">decoded</span>.<span class="fn">append</span>(raw, <span class="var">pos</span>, <span class="var">chunkSize</span>);               <span class="cmt">// copia o chunk</span>
-    <span class="var">pos</span> += <span class="var">chunkSize</span>;
-    <span class="kw">if</span> (<span class="var">pos</span> + <span class="num">2</span> <= raw.<span class="fn">length</span>()) <span class="var">pos</span> += <span class="num">2</span>;             <span class="cmt">// pula o \r\n após o dado</span>
-}
-<span class="kw">return</span> (<span class="var">decoded</span>);</pre>
+      <div class="func-section">
+        <div class="func-label">Decodificação — Client::decodeBody()</div>
+        <div class="func-text">Para <code>Content-Length</code> simples: pega no máximo <code>contentLength - bodyReceived</code> bytes do bloco (bytes extras pertencem à próxima requisição ou a lixo) e devolve <code>BODY_DONE</code> quando completou. Para chunked, <code>decodeChunked()</code> é uma máquina de estados que sobrevive entre chamadas, porque um chunk pode ser cortado em qualquer ponto pelo TCP.</div>
       </div>
 
-      <div class="box box-syntax">
-        <code>hexStream >> std::hex >> chunkSize</code> — <code>std::hex</code> é um manipulador de stream que instrui o operador <code>&gt;&gt;</code> a interpretar o próximo número como hexadecimal. Sem ele, "a" seria interpretado como falha de parse. Com ele, "a" = 10, "ff" = 255. O <code>hexStream.eof()</code> verifica que todo o string foi consumido — garante que "5x" (hex parcialmente inválido) seria rejeitado.
+      <table class="detail">
+        <thead><tr><th>ChunkState</th><th>O que faz</th></tr></thead>
+        <tbody>
+          <tr><td>CHUNK_SIZE</td><td>acumula a linha de tamanho em hexadecimal (extensões após <code>;</code> são ignoradas); inválida, vazia ou com mais de 15 dígitos → <code>BODY_ERROR</code> (vira 400)</td></tr>
+          <tr><td>CHUNK_DATA</td><td>copia até <code>chunkRemaining</code> bytes para a saída; pode durar vários blocos</td></tr>
+          <tr><td>CHUNK_DATA_END</td><td>espera a linha vazia (<code>\r\n</code>) depois do dado; qualquer outra coisa → <code>BODY_ERROR</code></td></tr>
+          <tr><td>CHUNK_TRAILER</td><td>depois do chunk de tamanho 0, consome trailers até a linha vazia final</td></tr>
+          <tr><td>CHUNK_DONE</td><td>body completo → <code>BODY_DONE</code></td></tr>
+        </tbody>
+      </table>
+
+<div class="code-block">
+        <div class="code-file">Client.cpp — decodeBody() (Content-Length)</div>
+        <pre><span class="type">size_t</span> missing = contentLength - bodyReceived;
+<span class="type">size_t</span> take = len &lt; missing ? len : missing;
+out.<span class="fn">append</span>(data, take);
+bodyReceived += take;
+<span class="kw">return</span> (bodyReceived == contentLength ? BODY_DONE : BODY_PARTIAL);</pre>
       </div>
 
-      <div class="box box-syntax">
-        <code>decoded.append(raw, pos, chunkSize)</code> — versão de <code>append</code> que recebe (string_fonte, posição_início, quantidade). Mais eficiente que <code>decoded += raw.substr(pos, chunkSize)</code> porque não cria uma string temporária intermediária — copia diretamente do raw para decoded.
-      </div>
-
-      <div class="box box-why">
-        É uma função <code>static</code> livre (fora da classe, antes do construtor) em vez de membro. Isso a torna invisível fora do arquivo — <code>static</code> em funções livres em C++ (e C) tem o efeito de limitar o linkage ao arquivo de compilação. É uma forma de "função privada de arquivo" sem precisar declará-la no header.
+      <div class="box box-note">
+        A linha de tamanho do chunk é limitada a 1024 caracteres (<code>chunkLine</code>) — sem esse limite, um cliente malicioso poderia mandar uma "linha" infinita e esgotar a memória.
       </div>
 
     </div>
@@ -337,47 +317,62 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">O que valida e por que a ordem importa</div>
-        <div class="func-text">Lê os 3 tokens da request line: método, URI, versão. Depois tenta ler um 4º token — se conseguir, a linha tem tokens demais e é inválida. Depois valida cada campo individualmente. Só seta <code>valid = true</code> ao final, se tudo passou — é um padrão pessimista: assume inválido até provar o contrário.</div>
+        <div class="func-text">Lê os 3 tokens (método, URI, versão) e tenta um 4º — se existir, há tokens demais. Depois valida cada campo na ordem: método só A-Z, tamanho da URI (414 antes de qualquer outra checagem da URI), URI começa com <code>/</code>, versão no formato <code>HTTP/d.d</code> (505 se não for 1.0 ou 1.1). Só ao final decodifica e normaliza o path, atribui os atributos e zera <code>errorCode</code>. Qualquer <code>return</code> antes disso deixa o código que estava (400, 414 ou 505).</div>
       </div>
 
-      <div class="code-block">
+<div class="code-block">
         <div class="code-file">HttpRequest.cpp — parseRequestLine()</div>
-        <pre><span class="type">std::istringstream</span> <span class="var">stream</span>(<span class="var">line</span>);
-<span class="type">std::string</span> <span class="var">tempMethod</span>, <span class="var">tempUri</span>, <span class="var">tempVersion</span>;
-<span class="kw">if</span> (!(stream >> <span class="var">tempMethod</span> >> <span class="var">tempUri</span> >> <span class="var">tempVersion</span>))
-    <span class="kw">return</span>;                          <span class="cmt">// menos de 3 tokens → inválido</span>
-<span class="type">std::string</span> <span class="var">extraToken</span>;
-<span class="kw">if</span> (stream >> <span class="var">extraToken</span>)
-    <span class="kw">return</span>;                          <span class="cmt">// mais de 3 tokens → inválido</span>
-
-<span class="cmt">// método: só letras maiúsculas (A-Z)</span>
-<span class="kw">if</span> (<span class="var">tempMethod</span>.<span class="fn">empty</span>() || <span class="var">tempMethod</span>.<span class="fn">find_first_not_of</span>(<span class="str">"ABCDEFGHIJKLMNOPQRSTUVWXYZ"</span>) != <span class="type">std::string</span>::npos)
+        <pre><span class="type">std</span>::<span class="type">istringstream</span> <span class="fn">stream</span>(line);
+<span class="type">std</span>::<span class="type">string</span> tempMethod, tempUri, tempVersion;
+<span class="kw">if</span> (!(stream &gt;&gt; tempMethod &gt;&gt; tempUri &gt;&gt; tempVersion))
+    <span class="kw">return</span>;                              <span class="cmt">// menos de 3 tokens → 400</span>
+<span class="type">std</span>::<span class="type">string</span> extraToken;
+<span class="kw">if</span> (stream &gt;&gt; extraToken)
+    <span class="kw">return</span>;                              <span class="cmt">// mais de 3 tokens → 400</span>
+<span class="kw">if</span> (tempMethod.<span class="fn">empty</span>() || tempMethod.<span class="fn">find_first_not_of</span>(<span class="str">"ABCDEFGHIJKLMNOPQRSTUVWXYZ"</span>) != <span class="type">std</span>::<span class="type">string</span>::npos)
     <span class="kw">return</span>;
-
-<span class="cmt">// URI: deve começar com '/'</span>
-<span class="kw">if</span> (<span class="var">tempUri</span>.<span class="fn">empty</span>() || <span class="var">tempUri</span>[<span class="num">0</span>] != <span class="str">'/'</span>)
+<span class="kw">if</span> (tempUri.<span class="fn">length</span>() &gt; MAX_TARGET) {
+    errorCode = <span class="num">414</span>;
     <span class="kw">return</span>;
-
-<span class="cmt">// versão: deve começar com "HTTP/"</span>
-<span class="kw">if</span> (<span class="var">tempVersion</span>.<span class="fn">find</span>(<span class="str">"HTTP/"</span>) != <span class="num">0</span>)
+}
+<span class="kw">if</span> (tempUri.<span class="fn">empty</span>() || tempUri[<span class="num">0</span>] != <span class="str">'/'</span>)
     <span class="kw">return</span>;
+<span class="kw">if</span> (tempVersion.<span class="fn">length</span>() != <span class="num">8</span> || tempVersion.<span class="fn">compare</span>(<span class="num">0</span>, <span class="num">5</span>, <span class="str">"HTTP/"</span>) != <span class="num">0</span>
+    || !<span class="type">std</span>::<span class="fn">isdigit</span>(tempVersion[<span class="num">5</span>]) || tempVersion[<span class="num">6</span>] != <span class="str">'.'</span> || !<span class="type">std</span>::<span class="fn">isdigit</span>(tempVersion[<span class="num">7</span>]))
+    <span class="kw">return</span>;
+<span class="kw">if</span> (tempVersion != <span class="str">"HTTP/1.1"</span> &amp;&amp; tempVersion != <span class="str">"HTTP/1.0"</span>) {
+    errorCode = <span class="num">505</span>;
+    <span class="kw">return</span>;
+}
+<span class="type">size_t</span> queryPos = tempUri.<span class="fn">find</span>(<span class="str">'?'</span>);
+<span class="type">std</span>::<span class="type">string</span> decodedPath;
+<span class="kw">if</span> (!<span class="fn">decodePath</span>(tempUri.<span class="fn">substr</span>(<span class="num">0</span>, queryPos), decodedPath))
+    <span class="kw">return</span>;                              <span class="cmt">// %XX inválido ou %00 → 400</span>
+method = tempMethod;
+target = tempUri;                        <span class="cmt">// URI original, usada em REQUEST_URI do CGI</span>
+path = <span class="fn">sanitizePath</span>(decodedPath);
+<span class="kw">if</span> (queryPos != <span class="type">std</span>::<span class="type">string</span>::npos)
+    query = tempUri.<span class="fn">substr</span>(queryPos + <span class="num">1</span>);
+version = tempVersion;
+errorCode = <span class="num">0</span>;                           <span class="cmt">// só aqui → tudo válido</span></pre>
+      </div>
 
-<span class="var">method</span> = <span class="var">tempMethod</span>;
-<span class="var">uri</span>    = <span class="var">tempUri</span>;
-<span class="var">version</span> = <span class="var">tempVersion</span>;
-<span class="var">valid</span>  = <span class="kw">true</span>;  <span class="cmt">// só aqui → tudo válido</span></pre>
+      <div class="func-section">
+        <div class="func-label">target, path e query — três visões da mesma URI</div>
+        <div class="func-text"><code>getTarget()</code> é a URI crua como chegou (vai para <code>REQUEST_URI</code> do CGI). <code>getQuery()</code> é o que vem depois do <code>?</code> (vai para <code>QUERY_STRING</code>). <code>getPath()</code> é a parte antes do <code>?</code>, já decodificada e normalizada — é o que o roteamento usa.</div>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">decodePath() e sanitizePath() — funções estáticas do arquivo</div>
+        <div class="func-text"><code>decodePath()</code> converte <code>%XX</code> em bytes (via <code>hexValue()</code>); escape truncado, com dígito não-hexa ou <code>%00</code> invalida o path. <code>sanitizePath()</code> quebra o path em segmentos, descarta <code>.</code> e segmentos vazios, e trata <code>..</code> removendo o segmento anterior (nunca sobe acima da raiz). Preserva a barra final. Efeito: <code>/a/../../etc/passwd</code> vira <code>/etc/passwd</code> <em>dentro da raiz do servidor</em> — o path nunca escapa do <code>root</code> da location.</div>
       </div>
 
       <div class="box box-syntax">
-        <code>find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ")</code> — retorna a posição do primeiro caractere que NÃO está no conjunto. Se retornar <code>npos</code>, todos os caracteres estão no conjunto — o método é pura maiúscula. É o idioma C++ para "string contém apenas estes caracteres".
-      </div>
-
-      <div class="box box-syntax">
-        <code>tempVersion.find("HTTP/") != 0</code> — <code>find()</code> retorna a posição onde a substring foi encontrada. Se retornar 0, a string começa com "HTTP/". Se retornar qualquer outra coisa (incluindo npos), não começa com "HTTP/". Isso é mais explícito que <code>tempVersion.substr(0,5) == "HTTP/"</code> — sem criar substring temporária.
+        <code>find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ")</code> — retorna a posição do primeiro caractere que NÃO está no conjunto. Se retornar <code>npos</code>, todos os caracteres estão no conjunto — o método é só maiúsculas. É o idioma C++ para "string contém apenas estes caracteres".
       </div>
 
       <div class="box box-why">
-        Variáveis temporárias (<code>tempMethod</code>, <code>tempUri</code>, <code>tempVersion</code>) antes de atribuir aos atributos. Isso garante atomicidade: ou todos os três são válidos e atribuídos, ou nenhum é. Sem temporárias, uma falha a meio do parse deixaria os atributos em estado inconsistente.
+        Variáveis temporárias (<code>tempMethod</code>, <code>tempUri</code>, <code>tempVersion</code>) antes de atribuir aos atributos: ou todos os campos são válidos e atribuídos, ou nenhum é. Sem elas, uma falha no meio deixaria os atributos num estado inconsistente.
       </div>
 
     </div>
@@ -390,22 +385,36 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">O que faz</div>
-        <div class="func-text">Encontra o primeiro <code>:</code> na linha. Tudo antes é a chave, tudo depois é o valor (com trim de espaços/tabs no início). Insere em <code>headers</code> (map). Se não encontrar <code>:</code>, ignora a linha silenciosamente — linha vazia ou malformada não causa erro.</div>
+        <div class="func-text">Encontra o primeiro <code>:</code>. Se não houver, se estiver na posição 0 (nome vazio) ou se houver espaço/tab antes dele, a linha é inválida → <code>errorCode = 400</code> (antes a linha malformada era ignorada em silêncio). O <strong>nome é guardado em minúsculas</strong> (<code>toLower()</code>) e o valor perde espaços/tabs dos dois lados.</div>
       </div>
-      <div class="code-block">
+<div class="code-block">
         <div class="code-file">HttpRequest.cpp — parseHeader()</div>
-        <pre><span class="type">size_t</span> <span class="var">colon</span> = line.<span class="fn">find</span>(<span class="str">':'</span>);
-<span class="kw">if</span> (<span class="var">colon</span> != <span class="type">std::string</span>::npos) {
-    <span class="type">std::string</span> <span class="var">key</span>   = line.<span class="fn">substr</span>(<span class="num">0</span>, <span class="var">colon</span>);
-    <span class="type">std::string</span> <span class="var">value</span> = line.<span class="fn">substr</span>(<span class="var">colon</span> + <span class="num">1</span>);
-    <span class="type">size_t</span> <span class="var">start</span> = value.<span class="fn">find_first_not_of</span>(<span class="str">" \t"</span>); <span class="cmt">// trim espaços iniciais</span>
-    <span class="kw">if</span> (<span class="var">start</span> != <span class="type">std::string</span>::npos)
-        <span class="var">value</span> = value.<span class="fn">substr</span>(<span class="var">start</span>);
-    <span class="var">headers</span>[<span class="var">key</span>] = <span class="var">value</span>; <span class="cmt">// insere ou sobrescreve no map</span>
-}</pre>
+        <pre><span class="type">size_t</span> colon = line.<span class="fn">find</span>(<span class="str">':'</span>);
+<span class="kw">if</span> (colon == <span class="type">std</span>::<span class="type">string</span>::npos || colon == <span class="num">0</span>
+    || line.<span class="fn">find_first_of</span>(<span class="str">" \t"</span>) &lt; colon) {
+    errorCode = <span class="num">400</span>;
+    <span class="kw">return</span>;
+}
+<span class="type">std</span>::<span class="type">string</span> key = <span class="fn">toLower</span>(line.<span class="fn">substr</span>(<span class="num">0</span>, colon));
+<span class="type">std</span>::<span class="type">string</span> value = line.<span class="fn">substr</span>(colon + <span class="num">1</span>);
+<span class="type">size_t</span> start = value.<span class="fn">find_first_not_of</span>(<span class="str">" \t"</span>);
+<span class="type">size_t</span> end = value.<span class="fn">find_last_not_of</span>(<span class="str">" \t"</span>);
+<span class="kw">if</span> (start == <span class="type">std</span>::<span class="type">string</span>::npos)
+    value = <span class="str">""</span>;
+<span class="kw">else</span>
+    value = value.<span class="fn">substr</span>(start, end - start + <span class="num">1</span>);
+<span class="kw">if</span> (headers.<span class="fn">count</span>(key) &amp;&amp; (key == <span class="str">"content-length"</span> || key == <span class="str">"host"</span>)
+    &amp;&amp; headers[key] != value) {
+    errorCode = <span class="num">400</span>;                     <span class="cmt">// duplicata conflitante</span>
+    <span class="kw">return</span>;
+}
+headers[key] = value;</pre>
       </div>
       <div class="box box-note">
-        <code>headers[key] = value</code> no <code>std::map</code> tem comportamento de inserção-ou-substituição: se a chave já existe, sobrescreve; se não, insere. Para headers HTTP isso é adequado — se o cliente mandar dois <code>Content-Type</code>, o segundo vence. O map mantém as chaves em ordem alfabética (por ser uma BST internamente) — não importa para o servidor, mas é relevante saber.
+        <code>headers[key] = value</code> sobrescreve se a chave já existe — para a maioria dos headers o último vence. As exceções são <code>Content-Length</code> e <code>Host</code>: repetidos com valores diferentes a requisição é rejeitada (é a base de ataques de request smuggling); repetidos com o mesmo valor, passam.
+      </div>
+      <div class="box box-why">
+        Nomes em minúsculas resolvem o problema do RFC ("header names são case-insensitive") em um só lugar. Antes o código procurava <code>Content-Length</code> em três grafias diferentes; agora tudo consulta <code>content-length</code>.
       </div>
     </div>
   </div>
@@ -415,8 +424,20 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s4">
   <div class="sec-head">
     <span class="sec-num">04</span>
-    <span class="sec-title">HttpRequest — getCookie()</span>
+    <span class="sec-title">HttpRequest — hasHeader(), getHeader() e getCookie()</span>
     <span class="sec-file">HttpRequest.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">bool</span> HttpRequest::<span class="name">hasHeader</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">name</span>) <span class="kw">const</span> · <span class="type">std::string</span> HttpRequest::<span class="name">getHeader</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">name</span>) <span class="kw">const</span>
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Consulta case-insensitive</div>
+        <div class="func-text">Ambas passam o nome por <code>toLower()</code> e procuram no map (cujas chaves já estão em minúsculas). Então <code>getHeader("Content-Type")</code>, <code>getHeader("content-type")</code> e <code>getHeader("CONTENT-TYPE")</code> são equivalentes. <code>getHeader()</code> devolve <code>""</code> se o header não existe — por isso <code>hasHeader()</code> existe, para distinguir "ausente" de "vazio".</div>
+      </div>
+    </div>
   </div>
 
   <div class="func">
@@ -427,43 +448,49 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
       <div class="func-section">
         <div class="func-label">O formato do header Cookie</div>
-        <div class="func-text">O browser envia todos os cookies em um único header: <code>Cookie: session_id=abc123; user=joao; theme=dark</code>. São pares <code>nome=valor</code> separados por <code>;</code>. getCookie recebe o nome desejado e percorre esse header manualmente para encontrar o valor.</div>
+        <div class="func-text">O browser envia todos os cookies em um único header: <code>Cookie: session_id=abc123; user=joao; theme=dark</code>. São pares <code>nome=valor</code> separados por <code>;</code>. <code>getCookie</code> recebe o nome desejado e percorre esse header manualmente.</div>
       </div>
 
       <div class="func-section">
         <div class="func-label">O algoritmo de busca</div>
-        <div class="func-text"><strong>1.</strong> Busca o header <code>"Cookie"</code> no map. Se não existir → retorna <code>""</code>.<br>
-        <strong>2.</strong> Loop: encontra o próximo <code>;</code> para delimitar o cookie atual. <code>substr(pos, semiPos - pos)</code> extrai um par "nome=valor".<br>
-        <strong>3.</strong> Encontra o <code>=</code> dentro do par. Divide em nome e valor. Aplica trim (find_first_not_of + find_last_not_of) no nome.<br>
-        <strong>4.</strong> Se o nome casar com o procurado → retorna o valor. Avança pos para depois do <code>;</code>.</div>
+        <div class="func-text"><strong>1.</strong> Busca a chave <code>"cookie"</code> (minúscula) no map. Se não existir → <code>""</code>.<br>
+        <strong>2.</strong> Loop: encontra o próximo <code>;</code> para delimitar o cookie atual e extrai o par com <code>substr</code>.<br>
+        <strong>3.</strong> Divide no <code>=</code>; aplica trim (<code>find_first_not_of</code> + <code>find_last_not_of</code>) no nome.<br>
+        <strong>4.</strong> Se o nome casar → retorna o valor (com espaços iniciais removidos). Senão avança <code>pos</code> para depois do <code>;</code>.</div>
       </div>
 
-      <div class="code-block">
+<div class="code-block">
         <div class="code-file">HttpRequest.cpp — getCookie() — núcleo do loop</div>
-        <pre><span class="type">size_t</span> <span class="var">pos</span> = <span class="num">0</span>;
-<span class="kw">while</span> (<span class="var">pos</span> < cookieHeader.<span class="fn">length</span>()) {
-    <span class="type">size_t</span> <span class="var">semiPos</span> = cookieHeader.<span class="fn">find</span>(<span class="str">';'</span>, <span class="var">pos</span>);
-    <span class="kw">if</span> (<span class="var">semiPos</span> == <span class="type">std::string</span>::npos)
-        <span class="var">semiPos</span> = cookieHeader.<span class="fn">length</span>(); <span class="cmt">// último cookie (sem ; no final)</span>
-    <span class="type">std::string</span> <span class="var">cookie</span> = cookieHeader.<span class="fn">substr</span>(<span class="var">pos</span>, <span class="var">semiPos</span> - <span class="var">pos</span>);
-    <span class="type">size_t</span> <span class="var">eqPos</span> = cookie.<span class="fn">find</span>(<span class="str">'='</span>);
-    <span class="kw">if</span> (<span class="var">eqPos</span> != <span class="type">std::string</span>::npos) {
-        <span class="type">std::string</span> <span class="var">cookieName</span> = cookie.<span class="fn">substr</span>(<span class="num">0</span>, <span class="var">eqPos</span>);
-        <span class="cmt">// trim: remove espaços no inicio e fim do nome</span>
-        <span class="type">size_t</span> <span class="var">start</span> = cookieName.<span class="fn">find_first_not_of</span>(<span class="str">" \t"</span>);
-        <span class="type">size_t</span> <span class="var">end</span>   = cookieName.<span class="fn">find_last_not_of</span>(<span class="str">" \t"</span>);
-        <span class="kw">if</span> (<span class="var">start</span> != <span class="type">std::string</span>::npos)
-            <span class="var">cookieName</span> = cookieName.<span class="fn">substr</span>(<span class="var">start</span>, <span class="var">end</span> - <span class="var">start</span> + <span class="num">1</span>);
-        <span class="kw">if</span> (<span class="var">cookieName</span> == <span class="var">name</span>)
-            <span class="kw">return</span> (cookie.<span class="fn">substr</span>(<span class="var">eqPos</span> + <span class="num">1</span>)); <span class="cmt">// retorna o valor</span>
+        <pre><span class="type">size_t</span> pos = <span class="num">0</span>;
+<span class="kw">while</span> (pos &lt; cookieHeader.<span class="fn">length</span>()) {
+    <span class="type">size_t</span> semiPos = cookieHeader.<span class="fn">find</span>(<span class="str">';'</span>, pos);
+    <span class="kw">if</span> (semiPos == <span class="type">std</span>::<span class="type">string</span>::npos)
+        semiPos = cookieHeader.<span class="fn">length</span>();       <span class="cmt">// último cookie (sem ; no final)</span>
+    <span class="type">std</span>::<span class="type">string</span> cookie = cookieHeader.<span class="fn">substr</span>(pos, semiPos - pos);
+    <span class="type">size_t</span> eqPos = cookie.<span class="fn">find</span>(<span class="str">'='</span>);
+    <span class="kw">if</span> (eqPos != <span class="type">std</span>::<span class="type">string</span>::npos) {
+        <span class="type">std</span>::<span class="type">string</span> cookieName = cookie.<span class="fn">substr</span>(<span class="num">0</span>, eqPos);
+        <span class="type">size_t</span> start = cookieName.<span class="fn">find_first_not_of</span>(<span class="str">" \t"</span>);
+        <span class="kw">if</span> (start != <span class="type">std</span>::<span class="type">string</span>::npos)
+            cookieName = cookieName.<span class="fn">substr</span>(start);
+        <span class="type">size_t</span> end = cookieName.<span class="fn">find_last_not_of</span>(<span class="str">" \t"</span>);
+        <span class="kw">if</span> (end != <span class="type">std</span>::<span class="type">string</span>::npos)
+            cookieName = cookieName.<span class="fn">substr</span>(<span class="num">0</span>, end + <span class="num">1</span>);
+        <span class="kw">if</span> (cookieName == name) {
+            <span class="type">std</span>::<span class="type">string</span> cookieValue = cookie.<span class="fn">substr</span>(eqPos + <span class="num">1</span>);
+            start = cookieValue.<span class="fn">find_first_not_of</span>(<span class="str">" \t"</span>);
+            <span class="kw">if</span> (start != <span class="type">std</span>::<span class="type">string</span>::npos)
+                cookieValue = cookieValue.<span class="fn">substr</span>(start);
+            <span class="kw">return</span> (cookieValue);
+        }
     }
-    <span class="var">pos</span> = <span class="var">semiPos</span> + <span class="num">1</span>; <span class="cmt">// avança para o próximo cookie</span>
+    pos = semiPos + <span class="num">1</span>;                         <span class="cmt">// próximo cookie</span>
 }
 <span class="kw">return</span> (<span class="str">""</span>);</pre>
       </div>
 
       <div class="box box-syntax">
-        <code>find_last_not_of(" \t")</code> — o par <code>find_first_not_of</code> + <code>find_last_not_of</code> é o idioma de trim bidirecional em C++98. O primeiro encontra onde o conteúdo real começa, o segundo onde termina. <code>substr(start, end - start + 1)</code> extrai só a parte não-espaço. O <code>+1</code> no tamanho é necessário porque end é um índice (inclusivo) e substr espera um comprimento.
+        O par <code>find_first_not_of</code> + <code>find_last_not_of</code> é o idioma de trim bidirecional em C++98: o primeiro acha onde o conteúdo real começa, o segundo onde termina. Aqui os dois são checados contra <code>npos</code> separadamente (um nome só de espaços não tem nenhum dos dois).
       </div>
 
     </div>
@@ -474,80 +501,58 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s5">
   <div class="sec-head">
     <span class="sec-num">05</span>
-    <span class="sec-title">HttpResponse — generateResponse() — o dispatcher</span>
-    <span class="sec-file">HttpResponse.cpp</span>
+    <span class="sec-title">HttpResponse — duas fases: begin() e finish()</span>
+    <span class="sec-file">HttpResponse.hpp · HttpResponse.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="type">std::string</span> HttpResponse::<span class="name">generateResponse</span>(<span class="kw">const</span> <span class="type">HttpRequest</span> &amp;<span class="param">req</span>, <span class="kw">const</span> <span class="type">ServerConfig</span> &amp;<span class="param">serverConfig</span>, <span class="type">std::map</span>&lt;<span class="type">std::string</span>, <span class="type">std::map</span>&lt;<span class="type">std::string</span>, <span class="type">std::string</span>&gt;&gt; &amp;<span class="param">sessions</span>)
+      <span class="type">BodyAction</span> HttpResponse::<span class="name">begin</span>(<span class="kw">const</span> <span class="type">HttpRequest</span> &amp;<span class="param">req</span>, <span class="kw">const</span> <span class="type">ServerConfig</span> &amp;<span class="param">serverConfig</span>, <span class="type">SessionMap</span> &amp;<span class="param">sessions</span>, <span class="type">size_t</span> <span class="param">contentLength</span>, <span class="type">FileQueue</span> &amp;<span class="param">queue</span>)
     </div>
     <div class="func-body">
 
       <div class="func-section">
         <div class="func-label">Recebe de quem / quando</div>
-        <div class="func-text">Chamada em <code>WebServ::handleClientRead()</code> logo após construir o <code>HttpRequest</code>. Recebe o request parseado, o ServerConfig correspondente ao socket que aceitou a conexão, e uma referência ao mapa de sessões do WebServ (passado por referência porque pode ser modificado no login).</div>
+        <div class="func-text">Chamada em <code>WebServ::onHeadersComplete()</code> assim que o HttpRequest é válido e o framing do body foi entendido — antes de qualquer byte do body ser lido. Recebe o request, o <code>ServerConfig</code> do socket que aceitou a conexão, o mapa de sessões (<code>SessionMap</code>, um <code>typedef</code> de <code>map&lt;string, map&lt;string,string&gt;&gt;</code>), o tamanho declarado do body e a <code>FileQueue</code> do Client (onde os uploads serão gravados).</div>
       </div>
 
       <div class="func-section">
-        <div class="func-label">Etapa 0 — URIs especiais de sessão</div>
-        <div class="func-text">Antes de qualquer roteamento, testa se a URI é <code>/session_login</code> ou <code>/session_profile</code>. Se for, processa e retorna imediatamente via <code>buildResponseString()</code>. Essas rotas são hardcoded — não passam pelo sistema de location matching. É uma decisão de implementação do bônus: simples e direta.</div>
+        <div class="func-label">O retorno: BodyAction</div>
+        <div class="func-text">A decisão de "o que fazer com o body que ainda vem" é um <code>enum BodyAction</code> dentro de HttpResponse.</div>
       </div>
+
+      <table class="detail">
+        <thead><tr><th>BodyAction</th><th>Significado</th><th>Destino do body (WebServ::consumeBody)</th></tr></thead>
+        <tbody>
+          <tr><td>BODY_NONE</td><td>resposta já decidida (erro, redirect, GET, DELETE, página de sessão)</td><td>nenhum — <code>respond()</code> imediato</td></tr>
+          <tr><td>BODY_CGI</td><td>a requisição roda um script CGI</td><td>arquivo temporário (<code>reqTmpPath</code>) via <code>client.files</code>, criado só se houver corpo; vira o stdin do script (sem corpo, o stdin é <code>/dev/null</code>)</td></tr>
+          <tr><td>BODY_UPLOAD</td><td>location com <code>upload_store</code> e método de escrita</td><td><code>response-&gt;feedUpload()</code>, bloco a bloco</td></tr>
+          <tr><td>BODY_MEMORY</td><td>só o login de sessão (POST <code>/session_login</code>)</td><td>buffer <code>bodyHead</code>, limitado a <code>MEMORY_BODY_LIMIT</code> = 4096 bytes</td></tr>
+          <tr><td>BODY_DISCARD</td><td>POST/PUT... sem <code>upload_store</code></td><td>lido e descartado; só a contagem de bytes importa</td></tr>
+        </tbody>
+      </table>
 
       <div class="func-section">
-        <div class="func-label">Etapa 1 — Longest-prefix matching das locations</div>
-        <div class="func-text">Remove barra final da URI de busca (<code>searchUri</code>). Itera sobre todas as locations do ServerConfig. Para cada location, remove barra final do path também, verifica se <code>searchUri</code> começa com <code>locPath</code> E uma das três condições seguintes: a URI tem o mesmo tamanho que locPath (match exato), o próximo caractere é <code>/</code> (evita que <code>/dir</code> case com <code>/directory</code>), ou a própria location é a raiz <code>/</code> — que funciona como catch-all e deve casar com qualquer URI, já que toda URI HTTP começa com <code>/</code>. Guarda a location com o path mais longo que casou, então uma location mais específica como <code>/uploads/</code> sempre vence sobre <code>/</code> quando ambas casam.</div>
+        <div class="func-label">Fase 2 — finish()</div>
+        <div class="func-text"><code>finish(req, serverConfig, sessions, bodyHead, bodySize)</code> é chamada em <code>WebServ::progress()</code> quando o body terminou e a <code>FileQueue</code> do Client já escreveu tudo (<code>files.idle()</code>). Para <code>BODY_MEMORY</code> chama <code>finishSessionLogin()</code>; para <code>BODY_UPLOAD</code>, <code>finishUpload()</code>; para <code>BODY_DISCARD</code> responde 200 com <code>"Body received: N bytes"</code>. No fim, volta <code>action</code> para <code>BODY_NONE</code>. Para CGI, <code>finish()</code> não é chamada: <code>progress()</code> chama <code>startCgi()</code> do WebServ.</div>
       </div>
 
-      <div class="code-block">
-        <div class="code-file">HttpResponse.cpp — generateResponse() — location matching</div>
-        <pre><span class="cmt">// remove barra final para comparação uniforme: "/uploads/" → "/uploads"</span>
-<span class="kw">if</span> (<span class="var">searchUri</span>.<span class="fn">length</span>() > <span class="num">1</span> && <span class="var">searchUri</span>[<span class="var">searchUri</span>.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'/'</span>)
-    <span class="var">searchUri</span>.<span class="fn">erase</span>(<span class="var">searchUri</span>.<span class="fn">length</span>() - <span class="num">1</span>);
-
-<span class="type">size_t</span> <span class="var">longestMatch</span> = <span class="num">0</span>;
-<span class="kw">for</span> (<span class="type">size_t</span> <span class="var">i</span> = <span class="num">0</span>; <span class="var">i</span> < locations.<span class="fn">size</span>(); ++<span class="var">i</span>) {
-    <span class="type">std::string</span> <span class="var">locPath</span> = locations[<span class="var">i</span>].<span class="fn">getPath</span>();
-    <span class="kw">if</span> (<span class="var">locPath</span>.<span class="fn">length</span>() > <span class="num">1</span> && <span class="var">locPath</span>[<span class="var">locPath</span>.<span class="fn">length</span>() - <span class="num">1</span>] == <span class="str">'/'</span>)
-        <span class="var">locPath</span>.<span class="fn">erase</span>(<span class="var">locPath</span>.<span class="fn">length</span>() - <span class="num">1</span>);
-
-    <span class="kw">if</span> (<span class="var">searchUri</span>.<span class="fn">find</span>(<span class="var">locPath</span>) == <span class="num">0</span>) {  <span class="cmt">// começa com locPath</span>
-        <span class="kw">if</span> (<span class="var">searchUri</span>.<span class="fn">length</span>() == <span class="var">locPath</span>.<span class="fn">length</span>() <span class="cmt">// match exato</span>
-            || <span class="var">searchUri</span>[<span class="var">locPath</span>.<span class="fn">length</span>()] == <span class="str">'/'</span> <span class="cmt">// ou próximo char é /</span>
-            || <span class="var">locPath</span> == <span class="str">"/"</span>) {              <span class="cmt">// ou a location é a raiz — catch-all</span>
-            <span class="kw">if</span> (<span class="var">locPath</span>.<span class="fn">length</span>() > <span class="var">longestMatch</span>) {
-                <span class="var">longestMatch</span> = <span class="var">locPath</span>.<span class="fn">length</span>();
-                <span class="var">matchedLoc</span> = &amp;locations[<span class="var">i</span>];
-            }
-        }
-    }
-}</pre>
+      <div class="chain">
+        <span class="ch purple">headers chegam</span>
+        <span class="arr">→</span>
+        <span class="ch red">begin() → BodyAction</span>
+        <span class="arr">→</span>
+        <span class="ch blue">body chega em blocos → consumeBody()</span>
+        <span class="arr">→</span>
+        <span class="ch">FileQueue grava (poll POLLOUT)</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">files.idle()</span>
+        <span class="arr">→</span>
+        <span class="ch green">finish() ou startCgi()</span>
       </div>
 
-      <div class="func-section">
-        <div class="func-label">Etapa 2 — Checagens em cascata com early return</div>
-        <div class="func-text">
-          Após encontrar a location, cada verificação falha com <code>return(buildResponseString())</code>:<br>
-          <strong>a)</strong> Nenhuma location casou → 404.<br>
-          <strong>b)</strong> Location tem redirect → status 301/302 + Location header.<br>
-          <strong>c)</strong> Método não permitido → 405. Tem uma exceção: se a location tem CGI e o método é POST, força <code>methodAllowed = true</code> mesmo que POST não esteja na lista — permite CGI POST mesmo em locations sem POST explícito.<br>
-          <strong>d)</strong> Body excede maxBody → 413.
-        </div>
-      </div>
-
-      <div class="func-section">
-        <div class="func-label">Etapa 3 — Construção do targetFile</div>
-        <div class="func-text">Combina o root da location (ou do servidor) com a parte da URI após o path da location. Exemplo: URI <code>/uploads/foto.jpg</code>, location path <code>/uploads/</code>, root <code>www/uploads</code> → targetFile = <code>www/uploads/foto.jpg</code>.<br>
-        Caso especial: se a URI bate exatamente no path da location (ex: URI <code>/directory</code> = location <code>/directory/</code>), usa o index da location diretamente. Depois um segundo <code>stat()</code> verifica se targetFile é diretório — se for, acrescenta o index.</div>
-      </div>
-
-      <div class="func-section">
-        <div class="func-label">Etapa 4 — CGI ou método handler</div>
-        <div class="func-text">Se a extensão do targetFile bate com o <code>cgi_ext</code> da location → seta <code>needsCgi = true</code>, salva os paths e retorna <code>""</code> (string vazia). O WebServ detecta o <code>needsCgi</code> e inicia o CGI. Se não for CGI → despacha para <code>handleGet</code>, <code>handlePost</code> ou <code>handleDelete</code> conforme o método.</div>
-      </div>
-
-      <div class="box box-warn">
-        <strong>Retorno <code>""</code> no caso CGI</strong> é um contrato entre HttpResponse e WebServ. O WebServ em <code>handleClientRead()</code> faz: <code>if (resp.needsCgiExec()) { startCgi(); return; }</code>. A string vazia sinaliza que a resposta ainda não está pronta — será gerada pelo caminho do CGI. Qualquer outro retorno é tratado como resposta HTTP completa a ser enviada.
+      <div class="box box-why">
+        Separar em duas fases deixa o servidor responder antes de ler o body quando já dá (404, 405, 413 por <code>Content-Length</code>, redirect) e processar uploads grandes em streaming, sem guardar nada na RAM. Cada requisição tem seu próprio HttpResponse: <code>action</code>, <code>maxBodySize</code>, <code>location</code>, <code>uploadSink</code> e <code>parser</code> são o estado da requisição em andamento.
       </div>
 
     </div>
@@ -558,7 +563,95 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s6">
   <div class="sec-head">
     <span class="sec-num">06</span>
-    <span class="sec-title">HttpResponse — handleGet, handlePost, handleDelete</span>
+    <span class="sec-title">begin() — a cascata de decisões</span>
+    <span class="sec-file">HttpResponse.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig"><span class="name">A ordem importa: cada etapa pode encerrar com um return</span></div>
+    <div class="func-body">
+
+      <div class="func-section">
+        <div class="func-label">A ordem</div>
+        <div class="func-text">
+          <strong>0)</strong> <code>handleSession()</code> — rotas do bônus <code>/session_login</code> e <code>/session_profile</code>. Se casar, não passa pelas locations; só confere se <code>contentLength</code> cabe em <code>maxBodySize</code> (senão 413).<br>
+          <strong>1)</strong> <code>serverConfig.findLocation(req.getPath())</code> — longest-prefix match. Nenhuma location → 404.<br>
+          <strong>2)</strong> Location com redirect → <code>setStatus(código)</code> + <code>redirectUrl</code>.<br>
+          <strong>3)</strong> <code>location-&gt;allowsMethod()</code> falso → 405 com header <code>Allow</code> listando os métodos permitidos.<br>
+          <strong>4)</strong> Limite de body: o <code>client_max_body_size</code> da location (se &gt; 0) substitui o do servidor; <code>contentLength</code> maior → 413.<br>
+          <strong>5)</strong> Detecção de CGI (<code>findCgiScript</code>) → <code>BODY_CGI</code>.<br>
+          <strong>6)</strong> Caso contrário, despacha por método: GET → <code>handleGet()</code>, DELETE → <code>handleDelete()</code>; qualquer outro método permitido → sem <code>upload_store</code> é <code>BODY_DISCARD</code>, com <code>upload_store</code> é <code>beginUpload()</code> (<code>BODY_UPLOAD</code> se der certo).
+        </div>
+      </div>
+
+<div class="code-block">
+        <div class="code-file">HttpResponse.cpp — begin() — trecho central</div>
+        <pre>action = BODY_NONE;
+location = serverConfig.<span class="fn">findLocation</span>(req.<span class="fn">getPath</span>());
+<span class="kw">if</span> (!location) {
+    <span class="fn">setErrorResponse</span>(<span class="num">404</span>, &amp;serverConfig);
+    <span class="kw">return</span> (action);
+}
+<span class="cmt">// ... redirect ...</span>
+<span class="kw">if</span> (!location-&gt;<span class="fn">allowsMethod</span>(req.<span class="fn">getMethod</span>())) {
+    <span class="fn">setErrorResponse</span>(<span class="num">405</span>, &amp;serverConfig);
+    <span class="kw">const</span> <span class="type">std</span>::<span class="type">vector</span>&lt;<span class="type">std</span>::<span class="type">string</span>&gt; &amp;allowed = location-&gt;<span class="fn">getAllowedMethods</span>();
+    <span class="type">std</span>::<span class="type">string</span> allowHeader;
+    <span class="kw">for</span> (<span class="type">size_t</span> i = <span class="num">0</span>; i &lt; allowed.<span class="fn">size</span>(); ++i)
+        allowHeader += (i ? <span class="str">", "</span> : <span class="str">""</span>) + allowed[i];
+    <span class="fn">addHeader</span>(<span class="str">"Allow"</span>, allowHeader);
+    <span class="kw">return</span> (action);
+}
+<span class="kw">if</span> (location-&gt;<span class="fn">getClientMaxBodySize</span>() &gt; <span class="num">0</span>)
+    maxBodySize = location-&gt;<span class="fn">getClientMaxBodySize</span>();
+<span class="kw">if</span> (contentLength &gt; maxBodySize) {
+    <span class="fn">setErrorResponse</span>(<span class="num">413</span>, &amp;serverConfig);
+    <span class="kw">return</span> (action);
+}</pre>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">findLocation — longest-prefix matching (ServerConfig)</div>
+        <div class="func-text">A busca está em <code>ServerConfig::findLocation()</code>. Remove a barra final da URI e de cada <code>locPath</code>, e aceita a location se a URI começa com ela <em>e</em> (tem o mesmo tamanho, <em>ou</em> o próximo caractere é <code>/</code>, <em>ou</em> a location é a raiz <code>/</code>). Isso evita que <code>/dir</code> case com <code>/directory</code>. Entre as que casam, vence o path mais longo — <code>/uploads/</code> sempre ganha de <code>/</code>.</div>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">Detecção de CGI e PATH_INFO — findCgiScript()</div>
+        <div class="func-text">Função estática que percorre os segmentos do path <em>depois do prefixo da location</em> e pergunta a <code>loc.findCgiInterpreter(segmento)</code> se aquele nome de arquivo tem interpretador configurado (extensão do <code>cgi_ext</code>). No primeiro segmento que tiver, o path até ele é o <code>scriptUrl</code> e o restante é o <code>extra</code>, que vira o <code>PATH_INFO</code>. Ex: <code>/cgi-bin/app.py/a/b</code> → script <code>/cgi-bin/app.py</code>, PATH_INFO <code>/a/b</code>. Se não houver resto, <code>cgiPathInfo</code> recebe o próprio path da requisição. Só vira CGI se <code>location-&gt;runsCgiFor(método)</code> também for verdadeiro (diretiva <code>cgi_methods</code>; sem ela, todo método permitido roda o CGI).</div>
+      </div>
+
+<div class="code-block">
+        <div class="code-file">HttpResponse.cpp — begin() — CGI</div>
+        <pre><span class="type">std</span>::<span class="type">string</span> interpreter = <span class="fn">findCgiScript</span>(*location, req.<span class="fn">getPath</span>(),
+    locPath == <span class="str">"/"</span> ? <span class="num">0</span> : locPath.<span class="fn">length</span>(), scriptUrl, extraPath);
+<span class="kw">if</span> (!interpreter.<span class="fn">empty</span>() &amp;&amp; location-&gt;<span class="fn">runsCgiFor</span>(req.<span class="fn">getMethod</span>())) {
+    cgiScriptPath = <span class="fn">mapToFile</span>(rootPath, locPath, scriptUrl);  <span class="cmt">// arquivo no disco</span>
+    cgiExecPath = interpreter;                                <span class="cmt">// ex: /usr/bin/python3</span>
+    cgiScriptName = scriptUrl;                                <span class="cmt">// SCRIPT_NAME</span>
+    cgiPathInfo = extraPath.<span class="fn">empty</span>() ? req.<span class="fn">getPath</span>() : extraPath;
+    action = BODY_CGI;
+    <span class="kw">return</span> (action);
+}</pre>
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">mapToFile() — URL → caminho no disco</div>
+        <div class="func-text">Pega a parte da URL depois do path da location e concatena ao <code>root</code> (o da location, ou o do servidor se a location não tiver). Ex: URL <code>/uploads/foto.jpg</code>, location <code>/uploads</code>, root <code>www/uploads</code> → <code>www/uploads/foto.jpg</code>. Insere um <code>/</code> só se faltar.</div>
+      </div>
+
+      <div class="box box-warn">
+        O 413 de <code>begin()</code> só enxerga o <code>Content-Length</code> declarado. Em requisições <code>chunked</code> não há tamanho de antemão, então <code>WebServ::consumeBody()</code> confere <code>bodyReceived &gt; getMaxBodySize()</code> a cada bloco (por isso o getter <code>getMaxBodySize()</code> existe).
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════ -->
+<div class="section" id="s7">
+  <div class="sec-head">
+    <span class="sec-num">07</span>
+    <span class="sec-title">GET — handleGet(), serveFile(), listDirectory() e MIME</span>
     <span class="sec-file">HttpResponse.cpp</span>
   </div>
 
@@ -568,102 +661,310 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Dois caminhos: diretório ou arquivo</div>
-        <div class="func-text"><strong>Diretório:</strong> <code>stat()</code> confirma que é diretório (<code>S_ISDIR</code>). Se <code>autoindex == true</code>: abre com <code>opendir()</code>, itera com <code>readdir()</code>, gera HTML com links, fecha com <code>closedir()</code>. Se <code>autoindex == false</code>: retorna 404.<br><br>
-        <strong>Arquivo regular:</strong> <code>stat()</code> confirma <code>S_ISREG</code>. Detecta Content-Type pela extensão (<code>.css</code>, <code>.png</code>, <code>.jpg</code>, default <code>text/html</code>). Seta <code>isFileResponse = true</code>, salva o <code>filePath</code> e <code>fileSize = fileStat.st_size</code>. O arquivo em si <strong>não é aberto aqui</strong> — será lido em chunks pelo Client durante o envio.</div>
+        <div class="func-label">Os caminhos</div>
+        <div class="func-text"><code>stat()</code> falhou → 404. <strong>Não é diretório</strong> → <code>serveFile()</code>. <strong>Diretório</strong> → tenta o <code>index</code> (o da location, ou o do servidor); se <code>targetFile/index</code> existe e não é diretório, serve esse arquivo. Sem index: se <code>autoindex</code> está ligado → <code>listDirectory()</code>, senão 404.</div>
       </div>
-      <div class="code-block">
-        <div class="code-file">HttpResponse.cpp — handleGet() — autoindex e fileResponse</div>
-        <pre><span class="kw">if</span> (<span class="fn">stat</span>(<span class="var">targetFile</span>.<span class="fn">c_str</span>(), &amp;<span class="var">fileStat</span>) == <span class="num">0</span> &amp;&amp; <span class="fn">S_ISDIR</span>(<span class="var">fileStat</span>.st_mode)) {
-    <span class="kw">if</span> (<span class="var">matchedLoc</span> && <span class="var">matchedLoc</span>-><span class="fn">getAutoindex</span>()) {
-        <span class="type">DIR</span> *<span class="var">dir</span> = <span class="fn">opendir</span>(<span class="var">targetFile</span>.<span class="fn">c_str</span>());
-        <span class="kw">if</span> (!<span class="var">dir</span>) { <span class="fn">setErrorResponse</span>(<span class="num">403</span>, ...); <span class="kw">return</span>; }
-        <span class="type">std::ostringstream</span> <span class="var">page</span>;
-        <span class="kw">struct</span> <span class="type">dirent</span> *<span class="var">entry</span>;
-        <span class="kw">while</span> ((<span class="var">entry</span> = <span class="fn">readdir</span>(<span class="var">dir</span>)) != <span class="kw">NULL</span>) {
-            <span class="type">std::string</span> <span class="var">name</span> = <span class="var">entry</span>->d_name;
-            <span class="kw">if</span> (<span class="var">name</span> == <span class="str">"."</span>) <span class="kw">continue</span>;     <span class="cmt">// oculta "." mas mostra ".."</span>
-            <span class="var">page</span> << <span class="str">"&lt;a href=\""</span> << <span class="var">name</span> << <span class="str">"\"&gt;"</span> << <span class="var">name</span> << <span class="str">"&lt;/a&gt;\n"</span>;
-        }
-        <span class="fn">closedir</span>(<span class="var">dir</span>);
-        <span class="var">body</span> = <span class="var">page</span>.<span class="fn">str</span>();
-    }
-    <span class="kw">else</span> <span class="fn">setErrorResponse</span>(<span class="num">404</span>, ...);
+<div class="code-block">
+        <div class="code-file">HttpResponse.cpp — handleGet()</div>
+        <pre><span class="kw">struct</span> <span class="type">stat</span> fileStat;
+<span class="kw">if</span> (<span class="type">stat</span>(targetFile.<span class="fn">c_str</span>(), &amp;fileStat) != <span class="num">0</span>) {
+    <span class="fn">setErrorResponse</span>(<span class="num">404</span>, &amp;serverConfig);
     <span class="kw">return</span>;
 }
-<span class="kw">if</span> (<span class="fn">stat</span>(<span class="var">targetFile</span>.<span class="fn">c_str</span>(), &amp;<span class="var">fileStat</span>) == <span class="num">0</span> &amp;&amp; <span class="fn">S_ISREG</span>(<span class="var">fileStat</span>.st_mode)) {
-    <span class="cmt">// detecta Content-Type pela extensão</span>
-    <span class="var">isFileResponse</span> = <span class="kw">true</span>;
-    <span class="var">filePath</span> = <span class="var">targetFile</span>;
-    <span class="var">fileSize</span> = <span class="var">fileStat</span>.st_size; <span class="cmt">// tamanho para o Content-Length</span>
-    <span class="var">statusCode</span> = <span class="str">"200"</span>; <span class="var">statusMessage</span> = <span class="str">"OK"</span>;
+<span class="kw">if</span> (!<span class="fn">S_ISDIR</span>(fileStat.st_mode)) {
+    <span class="fn">serveFile</span>(serverConfig, targetFile, fileStat);
+    <span class="kw">return</span>;
 }
-<span class="kw">else</span> <span class="fn">setErrorResponse</span>(<span class="num">404</span>, ...);</pre>
+<span class="type">std</span>::<span class="type">string</span> index = matchedLoc-&gt;<span class="fn">getIndex</span>().<span class="fn">empty</span>() ? serverConfig.<span class="fn">getIndex</span>() : matchedLoc-&gt;<span class="fn">getIndex</span>();
+<span class="kw">if</span> (!index.<span class="fn">empty</span>()) {
+    <span class="type">std</span>::<span class="type">string</span> indexFile = targetFile + <span class="str">"/"</span> + index;
+    <span class="kw">struct</span> <span class="type">stat</span> indexStat;
+    <span class="kw">if</span> (<span class="type">stat</span>(indexFile.<span class="fn">c_str</span>(), &amp;indexStat) == <span class="num">0</span> &amp;&amp; !<span class="fn">S_ISDIR</span>(indexStat.st_mode)) {
+        <span class="fn">serveFile</span>(serverConfig, indexFile, indexStat);
+        <span class="kw">return</span>;
+    }
+}
+<span class="kw">if</span> (matchedLoc-&gt;<span class="fn">getAutoindex</span>())
+    <span class="fn">listDirectory</span>(req, serverConfig, targetFile, matchedLoc);
+<span class="kw">else</span>
+    <span class="fn">setErrorResponse</span>(<span class="num">404</span>, &amp;serverConfig);</pre>
       </div>
       <div class="box box-syntax">
-        <code>stat(path, &amp;fileStat)</code> — syscall POSIX que preenche um <code>struct stat</code> com metadados do arquivo (tamanho, tipo, permissões, timestamps). Retorna 0 em sucesso, -1 em erro. <code>S_ISDIR(fileStat.st_mode)</code> e <code>S_ISREG(fileStat.st_mode)</code> são macros que testam o campo <code>st_mode</code>. <code>fileStat.st_size</code> é o tamanho em bytes — usado como <code>Content-Length</code>.
+        <code>stat(path, &amp;fileStat)</code> — syscall POSIX que preenche um <code>struct stat</code> com metadados (tamanho, tipo, permissões). Retorna 0 em sucesso. <code>S_ISDIR</code> e <code>S_ISREG</code> são macros que testam <code>st_mode</code>; <code>st_size</code> é o tamanho em bytes, usado como <code>Content-Length</code>.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> HttpResponse::<span class="name">serveFile</span>(<span class="param">serverConfig</span>, <span class="param">path</span>, <span class="param">fileStat</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">O que faz</div>
+        <div class="func-text">Se não é arquivo regular ou <code>access(path, R_OK)</code> falha → 403. Senão: status 200, <code>contentType = mimeType(path)</code> e <code>setFileBody(path, st_size)</code>, que marca <code>isFileResponse</code> e guarda <code>filePath</code>/<code>fileSize</code>. O arquivo <strong>não é aberto aqui</strong>: o WebServ abre depois (em <code>respond()</code>) e o envia em blocos, com o <code>Content-Length</code> vindo do <code>st_size</code>.</div>
       </div>
       <div class="box box-why">
-        <code>isFileResponse = true</code> em vez de ler o arquivo aqui: arquivos podem ser grandes (MB ou GB). Ler tudo em memória de uma vez seria impraticável. Com <code>isFileResponse</code>, o Client abre o arquivo depois e lê em chunks de 64KB por ciclo do poll(). O Content-Length ainda é correto porque usamos <code>st_size</code> do stat — sem precisar ler o conteúdo.
+        <code>isFileResponse</code> em vez de ler o arquivo na hora: arquivos podem ter MB ou GB; ler tudo em memória seria impraticável. O arquivo só é lido quando o <code>poll()</code> diz que o socket aceita escrita.
       </div>
     </div>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> HttpResponse::<span class="name">handlePost</span>(<span class="param">req</span>, <span class="param">serverConfig</span>, <span class="param">targetFile</span>, <span class="param">matchedLoc</span>)
+      <span class="kw">static</span> <span class="type">std::string</span> <span class="name">mimeType</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">path</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Parse de multipart/form-data — o upload de arquivo</div>
-        <div class="func-text">Verifica Content-Type pelo header. Se for <code>multipart/form-data</code>: extrai o boundary (<code>"boundary="</code> no header). O boundary delimita cada parte do multipart.<br>
-        Encontra o boundary no body, pula para o <code>\r\n\r\n</code> do part-header para chegar no conteúdo binário real. Extrai o filename do <code>Content-Disposition: form-data; name="file"; filename="foto.jpg"</code>. Encontra o fim do arquivo buscando o boundary novamente (recua 2 bytes para remover o <code>\r\n</code> antes do boundary). Abre um <code>ofstream</code> em modo binário e escreve com <code>ofs.write()</code>.</div>
+        <div class="func-label">Tabela de MIME</div>
+        <div class="func-text">Olha só a extensão do <em>último</em> componente do path (um ponto num diretório, como <code>/a.b/arquivo</code>, não conta), em minúsculas. Sem extensão ou desconhecida → <code>application/octet-stream</code>.</div>
       </div>
-      <div class="code-block">
-        <div class="code-file">HttpResponse.cpp — handlePost() — extração do arquivo</div>
-        <pre><span class="type">std::string</span> <span class="var">boundary</span> = <span class="str">"--"</span> + it->second.<span class="fn">substr</span>(<span class="var">pos</span> + <span class="num">9</span>); <span class="cmt">// "--" + valor após "boundary="</span>
-
-<span class="type">size_t</span> <span class="var">fileStart</span> = reqBody.<span class="fn">find</span>(<span class="var">boundary</span>);
-<span class="var">fileStart</span> += boundary.<span class="fn">length</span>();
-<span class="var">fileStart</span> = reqBody.<span class="fn">find</span>(<span class="str">"\r\n\r\n"</span>, <span class="var">fileStart</span>); <span class="cmt">// pula os headers do part</span>
-<span class="var">fileStart</span> += <span class="num">4</span>;                                     <span class="cmt">// pula o \r\n\r\n</span>
-
-<span class="type">size_t</span> <span class="var">fileEnd</span> = reqBody.<span class="fn">find</span>(<span class="var">boundary</span>, <span class="var">fileStart</span>); <span class="cmt">// próximo boundary = fim do arquivo</span>
-<span class="kw">if</span> (<span class="var">fileEnd</span> >= <span class="num">2</span>) <span class="var">fileEnd</span> -= <span class="num">2</span>;  <span class="cmt">// recua 2 para remover \r\n antes do boundary</span>
-
-<span class="type">std::ofstream</span> <span class="var">ofs</span>(savePath.<span class="fn">c_str</span>(), <span class="type">std::ios::out</span> | <span class="type">std::ios::binary</span>);
-<span class="kw">if</span> (<span class="var">ofs</span>) {
-    <span class="var">ofs</span>.<span class="fn">write</span>(reqBody.<span class="fn">c_str</span>() + <span class="var">fileStart</span>, <span class="var">fileEnd</span> - <span class="var">fileStart</span>); <span class="cmt">// escrita binária direta</span>
-    <span class="var">statusCode</span> = <span class="str">"201"</span>;
-}</pre>
-      </div>
-      <div class="box box-syntax">
-        <code>ofs.write(ptr, count)</code> — escreve exatamente <code>count</code> bytes do ponteiro <code>ptr</code> sem interpretação. É a forma correta para dados binários — em contraste com <code>ofs &lt;&lt;</code> que interpretaria bytes especiais (como <code>\0</code> em strings C). <code>reqBody.c_str() + fileStart</code> é aritmética de ponteiro: obtém um <code>const char*</code> apontando para a posição exata do início do arquivo no buffer.
-      </div>
-      <div class="box box-note">
-        Se o Content-Type não for multipart: o servidor aceita o body cru como dados e retorna 201. Isso é útil para testes com <code>curl -d "dados"</code> — sem precisar montar um multipart completo.
-      </div>
+      <table class="detail">
+        <thead><tr><th>Extensão</th><th>Content-Type</th></tr></thead>
+        <tbody>
+          <tr><td>html, htm</td><td>text/html; charset=utf-8</td></tr>
+          <tr><td>css</td><td>text/css</td></tr>
+          <tr><td>js</td><td>application/javascript</td></tr>
+          <tr><td>json</td><td>application/json</td></tr>
+          <tr><td>txt</td><td>text/plain; charset=utf-8</td></tr>
+          <tr><td>png · jpg/jpeg · gif · svg · ico · webp</td><td>image/png · image/jpeg · image/gif · image/svg+xml · image/x-icon · image/webp</td></tr>
+          <tr><td>pdf · mp4 · mp3</td><td>application/pdf · video/mp4 · audio/mpeg</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> HttpResponse::<span class="name">handleDelete</span>(<span class="param">req</span>, <span class="param">serverConfig</span>, <span class="param">targetFile</span>)
+      <span class="kw">void</span> HttpResponse::<span class="name">listDirectory</span>(<span class="param">req</span>, <span class="param">serverConfig</span>, <span class="param">dirPath</span>, <span class="param">matchedLoc</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">O que faz — mais simples das 3</div>
-        <div class="func-text">Chama <code>std::remove(targetFile.c_str())</code>. <code>std::remove()</code> é a função da biblioteca padrão C++ (de <code>&lt;cstdio&gt;</code>) para remover um arquivo do sistema de arquivos. É equivalente à syscall <code>unlink()</code> em POSIX, mas é a alternativa permitida pelas regras do subject da 42. Retorna 0 em sucesso → 200 OK. Retorna valor não-zero em falha (arquivo não existe, permissão negada) → 404 Not Found.</div>
+        <div class="func-label">Autoindex</div>
+        <div class="func-text"><code>opendir()</code> falhou → 403. Lê as entradas com <code>readdir()</code>, descarta <code>.</code> e <code>..</code> e <strong>ordena</strong> os nomes (<code>std::sort</code>). Monta uma página com <code>&lt;h1&gt;Index of /caminho/&lt;/h1&gt;</code> e um link por entrada, com href <strong>absoluto</strong> (<code>urlDir + nome</code>). Diretórios ganham <code>/</code> no final. Um link <code>../</code> é adicionado quando o diretório atual não é a raiz da location nem <code>/</code>.</div>
+      </div>
+      <div class="box box-warn">
+        Nomes de arquivo são entrada não confiável: o texto visível passa por <code>htmlEscape()</code> (escapa <code>&amp; &lt; &gt; " '</code>) e o href por <code>urlEncodePath()</code> (percent-encoding de tudo fora de <code>[A-Za-z0-9._~/-]</code>). Sem isso, um arquivo chamado <code>&lt;script&gt;...</code> executaria no navegador de quem abre a listagem.
       </div>
     </div>
   </div>
 </div>
 
 <!-- ══════════════════════════════ -->
-<div class="section" id="s7">
+<div class="section" id="s8">
   <div class="sec-head">
-    <span class="sec-num">07</span>
-    <span class="sec-title">HttpResponse — buildResponseHeader, setErrorResponse, sessões</span>
+    <span class="sec-num">08</span>
+    <span class="sec-title">MultipartParser — parser incremental e MultipartSink</span>
+    <span class="sec-file">Multipart.hpp · Multipart.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">class</span> <span class="name">MultipartSink</span> { <span class="kw">virtual</span> <span class="type">bool</span> <span class="name">beginPart</span>(<span class="param">fileName</span>); <span class="kw">virtual</span> <span class="type">bool</span> <span class="name">partData</span>(<span class="param">data</span>, <span class="param">len</span>); <span class="kw">virtual</span> <span class="type">bool</span> <span class="name">endPart</span>(); }
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">A interface</div>
+        <div class="func-text">Uma classe abstrata (métodos <code>virtual ... = 0</code>) que recebe o que o parser encontra: <code>beginPart(fileName)</code> no início de cada parte (o <code>fileName</code> é vazio para campos que não são arquivo), <code>partData(data, len)</code> a cada pedaço do conteúdo e <code>endPart()</code> ao fim. Se qualquer um retornar <code>false</code>, o parser aborta. O parser não sabe nada de arquivos nem de disco — isso é problema do sink.</div>
+      </div>
+      <div class="box box-syntax">
+        O destrutor também é <code>virtual</code> (<code>virtual ~MultipartSink() {}</code>), regra obrigatória em C++ para classes feitas para herança.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">bool</span> MultipartParser::<span class="name">feed</span>(<span class="kw">const</span> <span class="type">char</span> *<span class="param">data</span>, <span class="type">size_t</span> <span class="param">len</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Por que é incremental</div>
+        <div class="func-text">O body chega em blocos arbitrários do <code>recv()</code>; um delimitador pode ser cortado ao meio entre dois blocos. <code>feed()</code> acrescenta o bloco ao <code>buffer</code> interno e roda <code>step()</code> em loop até não haver mais progresso. Retorna <code>false</code> se o estado virou <code>FAILED</code>; <code>isFinished()</code> é verdadeiro só em <code>DONE</code> (viu o delimitador final <code>--</code>).</div>
+      </div>
+
+      <table class="detail">
+        <thead><tr><th>State</th><th>O que acontece</th></tr></thead>
+        <tbody>
+          <tr><td>PREAMBLE</td><td>descarta tudo até o primeiro delimitador</td></tr>
+          <tr><td>AFTER_DELIMITER</td><td>logo após o delimitador: <code>--</code> → <code>DONE</code>; <code>\r\n</code> → <code>HEADERS</code>; outra coisa → <code>FAILED</code></td></tr>
+          <tr><td>HEADERS</td><td>espera o fim dos headers da parte (<code>\r\n\r\n</code>), extrai o filename com <code>extractFileName()</code> e chama <code>sink.beginPart()</code>; mais de 16384 bytes sem fechar → <code>FAILED</code></td></tr>
+          <tr><td>BODY</td><td>entrega o conteúdo ao sink (<code>partData</code>) até achar o próximo delimitador; então <code>endPart()</code></td></tr>
+          <tr><td>DONE / FAILED</td><td>terminais; <code>feed()</code> não faz mais nada</td></tr>
+        </tbody>
+      </table>
+
+<div class="code-block">
+        <div class="code-file">Multipart.cpp — step() — PREAMBLE e BODY</div>
+        <pre><span class="kw">if</span> (state == PREAMBLE || state == BODY) {
+    <span class="type">size_t</span> pos = buffer.<span class="fn">find</span>(delimiter);
+    <span class="kw">if</span> (pos == <span class="type">std</span>::<span class="type">string</span>::npos) {
+        <span class="type">size_t</span> keep = delimiter.<span class="fn">length</span>() - <span class="num">1</span>;      <span class="cmt">// pode ser o começo de um delimitador cortado</span>
+        <span class="kw">if</span> (buffer.<span class="fn">length</span>() &gt; keep) {
+            <span class="type">size_t</span> emit = buffer.<span class="fn">length</span>() - keep;
+            <span class="kw">if</span> (state == BODY &amp;&amp; !sink.<span class="fn">partData</span>(buffer.<span class="fn">data</span>(), emit)) {
+                state = FAILED;
+                <span class="kw">return</span> (<span class="kw">false</span>);
+            }
+            buffer.<span class="fn">erase</span>(<span class="num">0</span>, emit);
+        }
+        <span class="kw">return</span> (<span class="kw">false</span>);                            <span class="cmt">// espera mais dados</span>
+    }
+    <span class="kw">if</span> (state == BODY &amp;&amp; ((pos &gt; <span class="num">0</span> &amp;&amp; !sink.<span class="fn">partData</span>(buffer.<span class="fn">data</span>(), pos)) || !sink.<span class="fn">endPart</span>())) {
+        state = FAILED;
+        <span class="kw">return</span> (<span class="kw">false</span>);
+    }
+    buffer.<span class="fn">erase</span>(<span class="num">0</span>, pos + delimiter.<span class="fn">length</span>());
+    state = AFTER_DELIMITER;
+    <span class="kw">return</span> (<span class="kw">true</span>);
+}</pre>
+      </div>
+
+      <div class="box box-why">
+        <strong>Os últimos <code>delimiter.length() - 1</code> bytes ficam retidos no buffer</strong> enquanto nenhum delimitador completo aparece: eles podem ser o início de um delimitador que termina no próximo bloco. Só o que vem antes disso é entregue ao sink. É o que torna o parser correto para qualquer tamanho de bloco, mesmo 1 byte por vez.
+      </div>
+
+      <div class="box box-syntax">
+        <strong>O truque do <code>"\r\n"</code> inicial:</strong> o primeiro delimitador do body é <code>--boundary</code>, mas os seguintes são <code>\r\n--boundary</code>. O construtor define <code>delimiter("\r\n--" + boundary)</code> e inicia <code>buffer("\r\n")</code> — assim um único delimitador casa nos dois casos, e o <code>\r\n</code> que pertence ao delimitador (e não ao arquivo) nunca é entregue ao sink.
+      </div>
+
+      <div class="func-section">
+        <div class="func-label">Funções estáticas</div>
+        <div class="func-text"><code>MultipartParser::extractBoundary(contentType)</code> — só aceita <code>multipart/form-data</code>; pega o valor de <code>boundary=</code>, com ou sem aspas, rejeitando boundary vazio ou maior que 70 caracteres (limite do RFC) — devolve <code>""</code> nesses casos. <code>extractFileName(headers)</code> (privada) — lê <code>filename=</code> da linha <code>Content-Disposition</code> (com aspas ou token); sem <code>filename</code> devolve <code>""</code>.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════ -->
+<div class="section" id="s9">
+  <div class="sec-head">
+    <span class="sec-num">09</span>
+    <span class="sec-title">Upload — beginUpload(), UploadSink e finishUpload()</span>
+    <span class="sec-file">HttpResponse.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">bool</span> HttpResponse::<span class="name">beginUpload</span>(<span class="param">req</span>, <span class="param">serverConfig</span>, <span class="param">queue</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Dois modos de upload</div>
+        <div class="func-text">Cria o <code>UploadSink</code> apontando para <code>location-&gt;getUploadStore()</code> e para a <code>FileQueue</code> do Client. <strong>Multipart:</strong> se o <code>Content-Type</code> é <code>multipart/form-data</code>, extrai o boundary (vazio → 400) e cria um <code>MultipartParser</code> ligado ao sink. <strong>Body cru:</strong> o body inteiro vira um único arquivo, com o nome do último componente da URL (ex: <code>POST /uploads/nota.txt</code>); se a URL é a própria location, gera <code>upload_&lt;tempo&gt;_&lt;contador&gt;</code> (<code>newUploadName()</code>). Nome inválido → 400; falha ao criar o arquivo → 500. Retorna <code>false</code> quando já definiu uma resposta de erro (e então <code>begin()</code> não muda para <code>BODY_UPLOAD</code>).</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">class</span> <span class="name">UploadSink</span> : <span class="kw">public</span> <span class="type">MultipartSink</span> <span class="cmt">// local de HttpResponse.cpp</span>
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">O que faz</div>
+        <div class="func-text">É o <code>MultipartSink</code> concreto. <code>beginPart(fileName)</code>: nome vazio = campo comum do formulário, ignorado (<code>return true</code> sem abrir nada). Senão, <code>safeFileName()</code> (guarda só o último componente do path, rejeita vazio, <code>.</code>, <code>..</code> e caracteres de controle — assim <code>../../etc/x</code> vira <code>x</code>); nome inválido → <code>errorCode = 400</code>. Depois <code>open(name)</code> cria o arquivo com <code>createUniqueFile()</code> e registra o fd na fila com <code>queue.start(fd, caminho, true)</code>. <code>partData()</code> faz <code>queue.append()</code>; <code>endPart()</code> faz <code>queue.finish()</code> e anota o nome em <code>saved</code>.</div>
+      </div>
+
+<div class="code-block">
+        <div class="code-file">HttpResponse.cpp — createUniqueFile()</div>
+        <pre><span class="cmt">// Cria dir/name sem sobrescrever: name_1.ext, name_2.ext... se já existir.</span>
+<span class="kw">for</span> (<span class="type">int</span> i = <span class="num">0</span>; i &lt; <span class="num">10000</span>; ++i) {
+    <span class="type">std</span>::<span class="type">ostringstream</span> candidate;
+    candidate &lt;&lt; stem;
+    <span class="kw">if</span> (i &gt; <span class="num">0</span>)
+        candidate &lt;&lt; <span class="str">"_"</span> &lt;&lt; i;
+    candidate &lt;&lt; ext;
+    <span class="type">std</span>::<span class="type">string</span> path = dir + <span class="str">"/"</span> + candidate.<span class="fn">str</span>();
+    <span class="kw">struct</span> <span class="type">stat</span> st;
+    <span class="kw">if</span> (<span class="type">stat</span>(path.<span class="fn">c_str</span>(), &amp;st) == <span class="num">0</span>)
+        <span class="kw">continue</span>;
+    <span class="type">int</span> fd = <span class="fn">open</span>(path.<span class="fn">c_str</span>(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, <span class="num">0644</span>);
+    <span class="kw">if</span> (fd &gt;= <span class="num">0</span>)
+        savedName = candidate.<span class="fn">str</span>();
+    <span class="kw">return</span> (fd);
+}
+<span class="kw">return</span> (-<span class="num">1</span>);</pre>
+      </div>
+
+      <div class="box box-why">
+        <code>O_CREAT | O_EXCL</code> garante, numa única syscall atômica, que o arquivo é novo: dois uploads simultâneos com o mesmo nome não se sobrescrevem. <code>O_CLOEXEC</code> impede que um CGI filho herde o fd do upload. O <code>stat()</code> antes é só um atalho para pular nomes já existentes.
+      </div>
+
+      <div class="box box-note">
+        O <code>UploadSink</code> nunca escreve em disco: <code>queue.append()</code> só enfileira os bytes na <code>FileQueue</code>, que grava um arquivo por vez quando o <code>poll()</code> reporta o fd como escrevível (<code>BUFFER_LIMIT</code> de 1 MB). O servidor não bloqueia e o único <code>poll()</code> continua sendo o único ponto de I/O.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> HttpResponse::<span class="name">finishUpload</span>(<span class="param">serverConfig</span>) · <span class="kw">bool</span> <span class="name">feedUpload</span>(<span class="param">data</span>, <span class="param">len</span>) · <span class="kw">void</span> <span class="name">endUpload</span>()
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Ciclo de vida</div>
+        <div class="func-text"><code>feedUpload()</code> repassa cada bloco ao parser (multipart) ou direto a <code>sink.partData()</code> (cru); retorna <code>false</code> se o multipart está malformado — o WebServ marca <code>uploadFailed</code> e ignora o resto do body. <code>endUpload()</code>, chamada em <code>bodyComplete()</code>, só importa no modo cru: fecha o arquivo único com <code>endPart()</code>. <code>finishUpload()</code> decide a resposta.</div>
+      </div>
+      <div class="func-section">
+        <div class="func-label">Sucesso e falha</div>
+        <div class="func-text"><strong>Falha</strong> (sink com <code>errorCode</code>, multipart não terminado, ou nenhum arquivo salvo): <code>queue.abort()</code> — remove os arquivos parciais (foram iniciados com <code>removeOnAbort = true</code>) — e responde com o <code>errorCode</code> do sink ou 400. <strong>Sucesso:</strong> status <strong>201 Created</strong>, <code>redirectUrl</code> apontando para o primeiro arquivo salvo (vira o header <code>Location</code>) e um corpo HTML com a lista dos arquivos criados (nomes com <code>htmlEscape()</code>, links com <code>urlEncodePath()</code>).</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════ -->
+<div class="section" id="s10">
+  <div class="sec-head">
+    <span class="sec-num">10</span>
+    <span class="sec-title">DELETE — handleDelete()</span>
+    <span class="sec-file">HttpResponse.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> HttpResponse::<span class="name">handleDelete</span>(<span class="param">serverConfig</span>, <span class="param">targetFile</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Cada falha tem seu status</div>
+        <div class="func-text"><strong>1.</strong> <code>stat()</code> falhou (não existe) → <strong>404</strong>.<br>
+        <strong>2.</strong> É diretório, ou o diretório pai não tem permissão de escrita+busca (<code>access(parent, W_OK | X_OK)</code>) → <strong>403</strong>.<br>
+        <strong>3.</strong> <code>std::remove()</code> falhou mesmo assim → <strong>500</strong>.<br>
+        <strong>4.</strong> Sucesso → <strong>200</strong> com "File Deleted Successfully".</div>
+      </div>
+<div class="code-block">
+        <div class="code-file">HttpResponse.cpp — handleDelete()</div>
+        <pre><span class="kw">struct</span> <span class="type">stat</span> st;
+<span class="kw">if</span> (<span class="type">stat</span>(targetFile.<span class="fn">c_str</span>(), &amp;st) != <span class="num">0</span>) {
+    <span class="fn">setErrorResponse</span>(<span class="num">404</span>, &amp;serverConfig);
+    <span class="kw">return</span>;
+}
+<span class="type">size_t</span> slash = targetFile.<span class="fn">rfind</span>(<span class="str">'/'</span>);
+<span class="type">std</span>::<span class="type">string</span> parent = (slash == <span class="type">std</span>::<span class="type">string</span>::npos) ? <span class="str">"."</span> : targetFile.<span class="fn">substr</span>(<span class="num">0</span>, slash + <span class="num">1</span>);
+<span class="kw">if</span> (<span class="fn">S_ISDIR</span>(st.st_mode) || <span class="fn">access</span>(parent.<span class="fn">c_str</span>(), W_OK | X_OK) != <span class="num">0</span>) {
+    <span class="fn">setErrorResponse</span>(<span class="num">403</span>, &amp;serverConfig);
+    <span class="kw">return</span>;
+}
+<span class="kw">if</span> (<span class="type">std</span>::<span class="fn">remove</span>(targetFile.<span class="fn">c_str</span>()) != <span class="num">0</span>) {
+    <span class="fn">setErrorResponse</span>(<span class="num">500</span>, &amp;serverConfig);
+    <span class="kw">return</span>;
+}
+<span class="fn">setStatus</span>(<span class="num">200</span>);</pre>
+      </div>
+      <div class="box box-why">
+        Antes qualquer falha virava 404, o que mentia ao cliente (um arquivo sem permissão "não existia"). Separar os casos dá o status semanticamente correto: 404 = ausente, 403 = proibido, 500 = erro do servidor. <code>std::remove()</code> (<code>&lt;cstdio&gt;</code>) é a forma permitida de apagar um arquivo.
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════ -->
+<div class="section" id="s11">
+  <div class="sec-head">
+    <span class="sec-num">11</span>
+    <span class="sec-title">Resposta, erros e sessões</span>
     <span class="sec-file">HttpResponse.cpp</span>
   </div>
 
@@ -674,25 +975,39 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Constrói o header HTTP completo</div>
-        <div class="func-text">Usa <code>std::ostringstream</code> para concatenar o header de forma eficiente. Determina <code>bodyLen</code>: se <code>isFileResponse</code> usa <code>fileSize</code> (do stat), senão usa <code>body.length()</code>. Adiciona <code>Location:</code> apenas se for 301/302 e <code>redirectUrl</code> não for vazio. Itera o vector <code>cookies</code> e adiciona um <code>Set-Cookie:</code> por linha. Sempre termina com <code>Connection: close\r\n\r\n</code>.</div>
+        <div class="func-text">Usa <code>std::ostringstream</code>. <code>bodyLen</code> é <code>fileSize</code> se <code>isFileResponse</code>, senão <code>body.length()</code>. Emite <code>Location:</code> sempre que <code>redirectUrl</code> não está vazio (redirects de location e o 201 do upload). Depois os <code>extraHeaders</code> (<code>addHeader</code>: o <code>Allow</code> do 405 e os headers repassados pelo CGI), um <code>Set-Cookie:</code> por entrada de <code>cookies</code>, e sempre <code>Connection: close\r\n\r\n</code>. <code>buildResponseString()</code> devolve só o header para resposta de arquivo e header + body para as demais.</div>
       </div>
-      <div class="code-block">
+<div class="code-block">
         <div class="code-file">HttpResponse.cpp — buildResponseHeader()</div>
-        <pre><span class="type">std::ostringstream</span> <span class="var">response</span>;
-<span class="type">size_t</span> <span class="var">bodyLen</span> = <span class="var">isFileResponse</span> ? <span class="var">fileSize</span> : body.<span class="fn">length</span>();
-<span class="var">response</span> << <span class="str">"HTTP/1.1 "</span> << <span class="var">statusCode</span> << <span class="str">" "</span> << <span class="var">statusMessage</span> << <span class="str">"\r\n"</span>;
-<span class="var">response</span> << <span class="str">"Content-Type: "</span>   << <span class="var">contentType</span> << <span class="str">"\r\n"</span>;
-<span class="var">response</span> << <span class="str">"Content-Length: "</span> << <span class="var">bodyLen</span>      << <span class="str">"\r\n"</span>;
-<span class="kw">if</span> ((<span class="var">statusCode</span> == <span class="str">"301"</span> || <span class="var">statusCode</span> == <span class="str">"302"</span>) && !<span class="var">redirectUrl</span>.<span class="fn">empty</span>())
-    <span class="var">response</span> << <span class="str">"Location: "</span> << <span class="var">redirectUrl</span> << <span class="str">"\r\n"</span>;
-<span class="kw">for</span> (<span class="type">size_t</span> <span class="var">i</span> = <span class="num">0</span>; <span class="var">i</span> < <span class="var">cookies</span>.<span class="fn">size</span>(); ++<span class="var">i</span>)
-    <span class="var">response</span> << <span class="str">"Set-Cookie: "</span> << <span class="var">cookies</span>[<span class="var">i</span>] << <span class="str">"\r\n"</span>;
-<span class="var">response</span> << <span class="str">"Connection: close\r\n"</span>;
-<span class="var">response</span> << <span class="str">"\r\n"</span>; <span class="cmt">// linha em branco que separa header do body</span>
-<span class="kw">return</span> (<span class="var">response</span>.<span class="fn">str</span>());</pre>
+        <pre><span class="type">std</span>::<span class="type">ostringstream</span> response;
+<span class="type">size_t</span> bodyLen = isFileResponse ? fileSize : body.<span class="fn">length</span>();
+response &lt;&lt; <span class="str">"HTTP/1.1 "</span> &lt;&lt; statusCode &lt;&lt; <span class="str">" "</span> &lt;&lt; statusMessage &lt;&lt; <span class="str">"\r\n"</span>;
+response &lt;&lt; <span class="str">"Content-Type: "</span> &lt;&lt; contentType &lt;&lt; <span class="str">"\r\n"</span>;
+response &lt;&lt; <span class="str">"Content-Length: "</span> &lt;&lt; bodyLen &lt;&lt; <span class="str">"\r\n"</span>;
+<span class="kw">if</span> (!redirectUrl.<span class="fn">empty</span>())
+    response &lt;&lt; <span class="str">"Location: "</span> &lt;&lt; redirectUrl &lt;&lt; <span class="str">"\r\n"</span>;
+<span class="kw">for</span> (<span class="type">size_t</span> i = <span class="num">0</span>; i &lt; extraHeaders.<span class="fn">size</span>(); ++i)
+    response &lt;&lt; extraHeaders[i].first &lt;&lt; <span class="str">": "</span> &lt;&lt; extraHeaders[i].second &lt;&lt; <span class="str">"\r\n"</span>;
+<span class="kw">for</span> (<span class="type">size_t</span> i = <span class="num">0</span>; i &lt; cookies.<span class="fn">size</span>(); ++i)
+    response &lt;&lt; <span class="str">"Set-Cookie: "</span> &lt;&lt; cookies[i] &lt;&lt; <span class="str">"\r\n"</span>;
+response &lt;&lt; <span class="str">"Connection: close\r\n"</span>;
+response &lt;&lt; <span class="str">"\r\n"</span>;
+<span class="kw">return</span> (response.<span class="fn">str</span>());</pre>
       </div>
       <div class="box box-syntax">
-        <code>std::ostringstream</code> é um string builder. O operador <code>&lt;&lt;</code> concatena ao buffer interno. <code>.str()</code> extrai a string final. É preferível a <code>string +=</code> repetido porque o ostringstream gerencia o buffer de forma mais eficiente — faz menos realocações. Também permite inserir tipos não-string (int, size_t) diretamente sem conversão manual.
+        <code>std::ostringstream</code> é um string builder: <code>&lt;&lt;</code> concatena no buffer interno e <code>.str()</code> extrai o resultado. Aceita inteiros e <code>size_t</code> direto, sem conversão manual.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> HttpResponse::<span class="name">setStatus</span>(<span class="type">int</span> <span class="param">code</span>) · <span class="name">setStatus</span>(<span class="type">int</span> <span class="param">code</span>, <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">reason</span>) · <span class="kw">static</span> <span class="type">std::string</span> <span class="name">reasonPhrase</span>(<span class="type">int</span> <span class="param">code</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Status em um lugar só</div>
+        <div class="func-text"><code>reasonPhrase()</code> é um <code>switch</code> com a frase de cada código usado pelo servidor (200, 201, 301, 302, 400, 403, 404, 405, 413, 414, 431, 500, 501, 502, 504, 505, entre outros; desconhecido → <code>"Unknown"</code>). <code>setStatus(code)</code> converte o int em string e busca a frase. A segunda versão aceita uma frase própria — usada quando o CGI manda <code>Status: 404 Algo</code>.</div>
       </div>
     </div>
   </div>
@@ -704,11 +1019,46 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Por que recebe um ponteiro e não referência</div>
-        <div class="func-text">Ponteiro permite o valor <code>NULL</code> (argumento default). Quando chamado sem ServerConfig (ex: dentro de handlePost para erro de diretório), não precisa de srv. Com referência seria obrigatório passar um objeto válido. O código verifica <code>if (srv)</code> antes de usar — padrão "ponteiro opcional" em C++98.</div>
+        <div class="func-text">Ponteiro permite o valor <code>NULL</code> (argumento default): chamadores sem ServerConfig à mão ainda conseguem gerar um erro. Com referência seria obrigatório passar um objeto válido. O código testa <code>srv ? ... : NULL</code> antes de usar — padrão "ponteiro opcional" em C++98.</div>
       </div>
       <div class="func-section">
-        <div class="func-label">Busca página de erro customizada</div>
-        <div class="func-text">Se <code>srv != NULL</code>: busca o código em <code>srv->getErrorPages()</code> (map). Se encontrar, chama <code>loadErrorPage(path, root)</code> que abre o arquivo e retorna o conteúdo. Se o arquivo existir e não for vazio → usa como body. Se falhar qualquer coisa → fallback para o HTML embutido <code>&lt;h1&gt;404 Not Found&lt;/h1&gt;</code>.</div>
+        <div class="func-label">Páginas de erro pré-carregadas</div>
+        <div class="func-text">Define o status, desliga <code>isFileResponse</code> e consulta <code>srv-&gt;getErrorPageContent(code)</code>, que devolve um <code>const std::string *</code> (ou <code>NULL</code>). Esse conteúdo já foi lido do disco na inicialização do servidor — nenhum arquivo é aberto durante o tratamento de uma requisição. Se não há página configurada, usa o HTML embutido <code>&lt;h1&gt;404 Not Found&lt;/h1&gt;</code> (com o código e a frase do momento).</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">bool</span> HttpResponse::<span class="name">handleSession</span>(<span class="param">req</span>, <span class="param">sessions</span>) · <span class="kw">void</span> <span class="name">finishSessionLogin</span>(<span class="param">sessions</span>, <span class="param">reqBody</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Bônus: sessões com cookie</div>
+        <div class="func-text">Chamada no começo de <code>begin()</code>, antes de qualquer location. Retorna <code>true</code> se tratou a rota:<br>
+        <strong>GET <code>/session_login</code></strong> — devolve um formulário HTML (<code>BODY_NONE</code>).<br>
+        <strong>POST <code>/session_login</code></strong> — pede o body em memória (<code>BODY_MEMORY</code>, até 4096 bytes). O login em si só acontece em <code>finishSessionLogin()</code>, quando <code>finish()</code> roda com o body já recebido.<br>
+        <strong><code>/session_profile</code></strong> — lê o cookie <code>session_id</code> com <code>getCookie()</code>, consulta <code>getSessionData(sessions, id, "user")</code> e mostra "Bem-vindo" ou "Nao logado!". O nome e o id passam por <code>htmlEscape()</code> antes de entrar na página.</div>
+      </div>
+      <div class="func-section">
+        <div class="func-label">O login — finishSessionLogin()</div>
+        <div class="func-text"><strong>1.</strong> Remove do mapa as sessões mais velhas que <code>SESSION_LIFETIME</code> (3600 s = 1 hora), usando o campo <code>"created"</code> de cada uma.<br>
+        <strong>2.</strong> Extrai <code>username=</code> do body <code>application/x-www-form-urlencoded</code> e decodifica com <code>formDecode()</code> (<code>+</code> vira espaço, <code>%XX</code> vira byte). Sem nome → <code>"Anonymous"</code>.<br>
+        <strong>3.</strong> Gera o id com <code>newSessionId()</code> e grava <code>user</code> e <code>created</code> no mapa.<br>
+        <strong>4.</strong> <code>addCookie("session_id=...; Path=/; HttpOnly")</code> e responde <strong>302</strong> com <code>redirectUrl = "/session_profile"</code>.</div>
+      </div>
+<div class="code-block">
+        <div class="code-file">HttpResponse.cpp — newSessionId()</div>
+        <pre><span class="kw">static</span> <span class="type">std</span>::<span class="type">string</span> <span class="fn">newSessionId</span>() {
+    <span class="kw">static</span> <span class="type">unsigned</span> <span class="type">long</span> counter = <span class="num">0</span>;
+    <span class="type">std</span>::<span class="type">ostringstream</span> sid;
+    sid &lt;&lt; <span class="str">"sess_"</span> &lt;&lt; <span class="type">std</span>::hex &lt;&lt; static_cast&lt;<span class="type">unsigned</span> <span class="type">long</span>&gt;(SocketUtils::<span class="fn">getCurrentTime</span>())
+        &lt;&lt; <span class="type">std</span>::<span class="fn">rand</span>() &lt;&lt; ++counter &lt;&lt; <span class="type">std</span>::<span class="fn">rand</span>();
+    <span class="kw">return</span> (sid.<span class="fn">str</span>());
+}</pre>
+      </div>
+      <div class="box box-why">
+        O id mistura o horário, dois <code>std::rand()</code> e um contador estático: o contador garante que dois logins no mesmo segundo nunca geram o mesmo id, e <code>HttpOnly</code> impede que JavaScript da página leia o cookie. As sessões vivem só na memória (<code>SessionMap</code> do WebServ) — reiniciar o servidor desloga todos.
       </div>
     </div>
   </div>
@@ -720,184 +1070,166 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Por que retorna referência para string estática</div>
-        <div class="func-text">Quando a sessão ou a chave não existem, a função precisa retornar algo. Não pode retornar uma string temporária por referência — ela seria destruída ao sair da função. A solução é uma <code>static std::string emptyStr = ""</code>: ela existe durante toda a vida do programa. Retornar <code>emptyStr</code> por referência é seguro. É um padrão comum em C++98 para "retorna referência ou string vazia sem copiar".</div>
+        <div class="func-text">Quando a sessão ou a chave não existem, a função precisa retornar algo. Não pode devolver uma string temporária por referência — seria destruída ao sair da função. A solução é uma <code>static std::string emptyStr = ""</code>, que vive até o fim do programa; devolvê-la por referência é seguro.</div>
       </div>
-      <div class="code-block">
+<div class="code-block">
         <div class="code-file">HttpResponse.cpp — getSessionData()</div>
-        <pre><span class="kw">static</span> <span class="type">std::string</span> <span class="var">emptyStr</span> = <span class="str">""</span>; <span class="cmt">// existe para sempre — pode retornar referência</span>
-<span class="type">std::map</span>&lt;...&gt;::<span class="type">const_iterator</span> <span class="var">it</span> = sessions.<span class="fn">find</span>(sessionId);
-<span class="kw">if</span> (<span class="var">it</span> == sessions.<span class="fn">end</span>())
-    <span class="kw">return</span> (<span class="var">emptyStr</span>); <span class="cmt">// sessão não existe</span>
-<span class="type">std::map</span>&lt;...&gt;::<span class="type">const_iterator</span> <span class="var">dataIt</span> = it->second.<span class="fn">find</span>(key);
-<span class="kw">if</span> (<span class="var">dataIt</span> == it->second.<span class="fn">end</span>())
-    <span class="kw">return</span> (<span class="var">emptyStr</span>); <span class="cmt">// chave não existe nessa sessão</span>
-<span class="kw">return</span> (<span class="var">dataIt</span>->second); <span class="cmt">// retorna referência ao valor real no map</span></pre>
+        <pre><span class="kw">static</span> <span class="type">std</span>::<span class="type">string</span> emptyStr = <span class="str">""</span>;
+<span class="type">std</span>::<span class="type">map</span>&lt;<span class="type">std</span>::<span class="type">string</span>, <span class="type">std</span>::<span class="type">map</span>&lt;<span class="type">std</span>::<span class="type">string</span>, <span class="type">std</span>::<span class="type">string</span>&gt; &gt;::const_iterator it = sessions.<span class="fn">find</span>(sessionId);
+<span class="kw">if</span> (it == sessions.<span class="fn">end</span>())
+    <span class="kw">return</span> (emptyStr);                  <span class="cmt">// sessão não existe</span>
+<span class="type">std</span>::<span class="type">map</span>&lt;<span class="type">std</span>::<span class="type">string</span>, <span class="type">std</span>::<span class="type">string</span>&gt;::const_iterator dataIt = it-&gt;second.<span class="fn">find</span>(key);
+<span class="kw">if</span> (dataIt == it-&gt;second.<span class="fn">end</span>())
+    <span class="kw">return</span> (emptyStr);                  <span class="cmt">// chave não existe nessa sessão</span>
+<span class="kw">return</span> (dataIt-&gt;second);                <span class="cmt">// referência ao valor real no map</span></pre>
       </div>
       <div class="box box-syntax">
-        <code>map::const_iterator</code> — iterador que não permite modificar os valores. Necessário porque a função é <code>const</code> (não modifica o objeto) e o mapa de sessões é <code>const</code>. Em C++11 seria possível usar <code>auto</code>, mas em C++98 o tipo completo é necessário. <code>it->second</code> acessa o valor do par (mapa de mapa): <code>it->first</code> é o sessionId, <code>it->second</code> é o <code>map&lt;string,string&gt;</code> de dados da sessão.
+        <code>const_iterator</code> não permite modificar os valores — necessário porque a função é <code>const</code> e o mapa chega como <code>const</code>. Em C++98 o tipo completo precisa ser escrito (sem <code>auto</code>). <code>it-&gt;first</code> é o sessionId; <code>it-&gt;second</code> é o <code>map&lt;string,string&gt;</code> de dados da sessão.
       </div>
     </div>
   </div>
 </div>
 
 <!-- ══════════════════════════════ -->
-<div class="section" id="s8">
+<div class="section" id="s12">
   <div class="sec-head">
-    <span class="sec-num">08</span>
-    <span class="sec-title">CgiHandler — buildEnvp() e startCgi()</span>
+    <span class="sec-num">12</span>
+    <span class="sec-title">CgiHandler — buildEnvp(), startCgi() e execCgiChild()</span>
     <span class="sec-file">CgiHandler.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">static void</span> CgiHandler::<span class="name">buildEnvp</span>(<span class="kw">const</span> <span class="type">HttpRequest</span> &amp;<span class="param">req</span>, <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">scriptFile</span>, <span class="type">std::vector</span>&lt;<span class="type">char*</span>&gt; &amp;<span class="param">envp</span>)
+      <span class="kw">static void</span> CgiHandler::<span class="name">buildEnvp</span>(<span class="kw">const</span> <span class="type">HttpRequest</span> &amp;<span class="param">req</span>, <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">scriptFile</span>, <span class="type">std::vector</span>&lt;<span class="type">char*</span>&gt; &amp;<span class="param">envp</span>, <span class="type">size_t</span> <span class="param">bodySize</span>, <span class="kw">const</span> <span class="type">CgiContext</span> &amp;<span class="param">ctx</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Por que envp é vector&lt;char*&gt; e não vector&lt;string&gt;</div>
-        <div class="func-text"><code>execve()</code> espera <code>char* argv[]</code> e <code>char* envp[]</code> — arrays de ponteiros para strings C terminadas em <code>\0</code>. <code>std::string</code> não é compatível diretamente. A solução é alocar cada variável de ambiente como um <code>char[]</code> com <code>new</code>, copiar o conteúdo com <code>strcpy</code>, e empurrar o ponteiro no vector. O vector termina com <code>NULL</code> — obrigatório para <code>execve()</code>.</div>
+        <div class="func-text"><code>execve()</code> espera <code>char *envp[]</code> — um array de ponteiros para strings C terminadas em <code>\0</code> e fechado por <code>NULL</code>. <code>buildEnvp</code> monta primeiro um <code>vector&lt;string&gt;</code> com as variáveis e depois copia cada uma para um <code>char[]</code> alocado com <code>new</code> (helper <code>pushEnv</code>, com <code>strcpy</code>). Ao final empurra o <code>NULL</code>. Se algo falhar a meio, <code>freeEnvp()</code> libera o que já foi alocado e o vetor fica vazio — <code>startCgi()</code> testa <code>envp.empty()</code> para detectar isso.</div>
       </div>
+
       <div class="func-section">
-        <div class="func-label">O helper pushEnv</div>
-        <div class="func-text">Função estática livre que aloca o <code>char[]</code>, copia a string e empurra no vector. Retorna bool — se a alocação falhar (<code>new</code> retorna NULL em sistemas onde não lança exceção), retorna false e <code>buildEnvp</code> chama <code>freeEnvp()</code> para liberar tudo que foi alocado até ali.</div>
+        <div class="func-label">O ambiente CGI/1.1 completo</div>
+        <div class="func-text">O que o servidor define: <code>GATEWAY_INTERFACE</code>, <code>SERVER_PROTOCOL</code>, <code>SERVER_SOFTWARE</code>, <code>SERVER_NAME</code>, <code>SERVER_PORT</code>, <code>REQUEST_METHOD</code>, <code>REQUEST_URI</code> (o target cru), <code>QUERY_STRING</code>, <code>SCRIPT_NAME</code>, <code>SCRIPT_FILENAME</code>, <code>PATH_INFO</code>, <code>REMOTE_ADDR</code> e <code>REDIRECT_STATUS=200</code>. <code>CONTENT_LENGTH</code> (com o <code>bodySize</code> real recebido) entra se houver body ou o header correspondente; <code>CONTENT_TYPE</code> se o request tiver. Os valores variáveis (nome do script, PATH_INFO, host, porta, endereço remoto) chegam na struct <code>CgiContext</code>, preenchida pelo WebServ.</div>
       </div>
+
       <div class="func-section">
-        <div class="func-label">Transformação dos headers HTTP em variáveis de ambiente</div>
-        <div class="func-text">Para cada header do request (exceto Content-Type, Content-Length, Transfer-Encoding que já têm variáveis específicas): prefixo <code>HTTP_</code> + nome do header em uppercase com traços (<code>-</code>) substituídos por underscores (<code>_</code>). Ex: header <code>X-Custom-Auth: valor</code> → env <code>HTTP_X_CUSTOM_AUTH=valor</code>. A transformação é feita caractere por caractere com aritmética de char: <code>c - 'a' + 'A'</code> converte minúscula para maiúscula.</div>
+        <div class="func-label">Headers HTTP viram variáveis HTTP_*</div>
+        <div class="func-text">Para cada header do request (menos <code>content-type</code>, <code>content-length</code> e <code>transfer-encoding</code>, que têm variáveis próprias): prefixo <code>HTTP_</code> + nome em maiúsculas, com <code>-</code> trocado por <code>_</code>. Ex: <code>x-custom-auth</code> → <code>HTTP_X_CUSTOM_AUTH</code>. Como o HttpRequest já guarda os nomes em minúsculas, a comparação com as exceções é direta.</div>
       </div>
-      <div class="code-block">
-        <div class="code-file">CgiHandler.cpp — transformação de header para env</div>
-        <pre><span class="type">std::string</span> <span class="var">envName</span> = <span class="str">"HTTP_"</span>;
-<span class="kw">for</span> (<span class="type">size_t</span> <span class="var">i</span> = <span class="num">0</span>; <span class="var">i</span> < key.<span class="fn">length</span>(); ++<span class="var">i</span>) {
-    <span class="type">char</span> <span class="var">c</span> = key[<span class="var">i</span>];
-    <span class="kw">if</span> (<span class="var">c</span> == <span class="str">'-'</span>)
-        <span class="var">envName</span> += <span class="str">'_'</span>;
-    <span class="kw">else if</span> (<span class="var">c</span> >= <span class="str">'a'</span> && <span class="var">c</span> <= <span class="str">'z'</span>)
-        <span class="var">envName</span> += (<span class="var">c</span> - <span class="str">'a'</span> + <span class="str">'A'</span>); <span class="cmt">// lowercase → uppercase: 'a'=97, 'A'=65, diff=32</span>
+<div class="code-block">
+        <div class="code-file">CgiHandler.cpp — headers → variáveis de ambiente</div>
+        <pre><span class="type">std</span>::<span class="type">string</span> envName = <span class="str">"HTTP_"</span>;
+<span class="kw">for</span> (<span class="type">size_t</span> i = <span class="num">0</span>; i &lt; key.<span class="fn">length</span>(); ++i) {
+    <span class="type">char</span> c = key[i];
+    <span class="kw">if</span> (c == <span class="str">'-'</span>)
+        envName += <span class="str">'_'</span>;
     <span class="kw">else</span>
-        <span class="var">envName</span> += <span class="var">c</span>;
-}</pre>
+        envName += <span class="type">std</span>::<span class="fn">toupper</span>(static_cast&lt;<span class="type">unsigned</span> <span class="type">char</span>&gt;(c));
+}
+vars.<span class="fn">push_back</span>(envName + <span class="str">"="</span> + it-&gt;second);</pre>
       </div>
       <div class="box box-syntax">
-        <code>c - 'a' + 'A'</code> — aritmética de caracteres. Em ASCII, <code>'a'</code> = 97 e <code>'A'</code> = 65. A diferença é sempre 32. Subtrair <code>'a'</code> obtém a posição na letra do alfabeto (0-25), somar <code>'A'</code> chega na maiúscula correspondente. Mais eficiente que <code>toupper()</code> pois evita a chamada de função — e em C++98 <code>toupper()</code> tem comportamento definido por locale, o que pode ser problemático.
+        <code>static_cast&lt;unsigned char&gt;(c)</code> antes de <code>toupper</code>: as funções de <code>&lt;cctype&gt;</code> têm comportamento indefinido para valores negativos de <code>char</code> (bytes acima de 127 em plataformas com <code>char</code> com sinal). O cast garante um valor de 0 a 255.
       </div>
     </div>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="type">CgiProcess</span> CgiHandler::<span class="name">startCgi</span>(<span class="param">cgiPath</span>, <span class="param">scriptFile</span>, <span class="param">req</span>, <span class="param">reqBodyPath</span>, <span class="param">bodySize</span>)
+      <span class="type">CgiProcess</span> CgiHandler::<span class="name">startCgi</span>(<span class="param">cgiPath</span>, <span class="param">scriptFile</span>, <span class="param">req</span>, <span class="param">reqBodyPath</span>, <span class="param">bodySize</span>, <span class="param">ctx</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Sequência completa antes do fork</div>
-        <div class="func-text"><strong>1.</strong> Cria <strong>apenas um pipe</strong>: <code>pipeOut[2]</code> (CGI → servidor, stdout do CGI). O body da requisição <strong>não é enviado por pipe</strong> — já está gravado em disco num arquivo temporário (<code>reqBodyPath</code>) pelo Client durante o recebimento da requisição.<br>
-        <strong>2.</strong> Chama <code>buildEnvp()</code> para montar o array de ambiente, incluindo <code>CONTENT_LENGTH</code> com o valor de <code>bodySize</code>.<br>
-        <strong>3.</strong> Cria o arquivo temporário de saída com nome único: <code>/tmp/webserv_cgi_PID_TIME_COUNTER</code>. Usa um <code>static unsigned int tmpCounter</code> para garantir unicidade mesmo com múltiplos CGIs no mesmo segundo. Abre com <code>O_RDWR | O_CREAT | O_EXCL</code> — <code>O_EXCL</code> garante que falha se o arquivo já existir (proteção contra race condition).
-        </div>
+        <div class="func-label">Recebe de quem / quando</div>
+        <div class="func-text">Chamada por <code>WebServ::startCgi()</code>, quando o body da requisição já foi completamente gravado em disco (<code>reqTmpPath</code>) pela <code>FileQueue</code>. O WebServ preenche o <code>CgiContext</code> (incluindo <code>fdsToClose</code>: sockets de escuta e fds de todos os clientes) e passa o caminho do body e seu tamanho.</div>
       </div>
       <div class="func-section">
-        <div class="func-label">O processo filho (pid == 0)</div>
-        <div class="func-text">Fecha a ponta de leitura do pipeOut (é do pai). Se <code>reqBodyPath</code> não for vazio, abre o arquivo do body em disco com <code>open(reqBodyPath, O_RDONLY)</code> e chama <code>dup2(bodyFd, STDIN_FILENO)</code> — o stdin do processo CGI passa a ser o arquivo em disco, sem precisar de pipe de entrada. Em seguida, <code>dup2(pipeOut[1], STDOUT_FILENO)</code> redireciona o stdout para o pipe de saída. Fecha os fds originais. Chama <code>execve()</code>. Se falhar → escreve "Status: 500\r\n\r\n" e chama <code>_exit(1)</code>.</div>
-      </div>
-      <div class="code-block">
-        <div class="code-file">CgiHandler.cpp — startCgi() — processo filho</div>
-        <pre><span class="kw">if</span> (<span class="var">pid</span> == <span class="num">0</span>) {                        <span class="cmt">// FILHO</span>
-    <span class="fn">close</span>(<span class="var">pipeOut</span>[<span class="num">0</span>]);                  <span class="cmt">// fecha a ponta de leitura do pipeOut (é do pai)</span>
-    <span class="type">int</span> <span class="var">bodyFd</span> = -<span class="num">1</span>;
-    <span class="kw">if</span> (!<span class="var">reqBodyPath</span>.<span class="fn">empty</span>()) {
-        <span class="var">bodyFd</span> = <span class="fn">open</span>(<span class="var">reqBodyPath</span>.<span class="fn">c_str</span>(), O_RDONLY);
-        <span class="kw">if</span> (<span class="var">bodyFd</span> >= <span class="num">0</span>) {
-            <span class="fn">dup2</span>(<span class="var">bodyFd</span>, STDIN_FILENO); <span class="cmt">// stdin = arquivo do body em disco</span>
-            <span class="fn">close</span>(<span class="var">bodyFd</span>);
-        }
-    }
-    <span class="fn">dup2</span>(<span class="var">pipeOut</span>[<span class="num">1</span>], STDOUT_FILENO);   <span class="cmt">// stdout = escrita do pipeOut</span>
-    <span class="fn">close</span>(<span class="var">pipeOut</span>[<span class="num">1</span>]);
-    <span class="type">char</span> *<span class="var">argv</span>[] = { <span class="var">arg0</span>, <span class="var">arg1</span>, <span class="kw">NULL</span> }; <span class="cmt">// ["/usr/bin/python3", "script.py", NULL]</span>
-    <span class="fn">execve</span>(<span class="var">cgiPath</span>.<span class="fn">c_str</span>(), <span class="var">argv</span>, &amp;<span class="var">envp</span>[<span class="num">0</span>]);
-    <span class="fn">write</span>(STDOUT_FILENO, <span class="str">"Status: 500\r\n\r\n"</span>, <span class="num">15</span>); <span class="cmt">// execve falhou</span>
-    <span class="fn">_exit</span>(<span class="num">1</span>);                             <span class="cmt">// _exit: não chama destructors C++</span>
-}</pre>
+        <div class="func-label">Sequência antes do fork</div>
+        <div class="func-text"><strong>1.</strong> Cria <strong>um único pipe</strong>, <code>pipeOut</code> (stdout do CGI → servidor). O body não vai por pipe: o filho o lê direto do arquivo em disco. Falha em <code>pipe()</code> → retorna <code>CgiProcess</code> com <code>valid = false</code>.<br>
+        <strong>2.</strong> <code>buildEnvp()</code>; envp vazio (alocação falhou) → fecha o pipe e retorna inválido.<br>
+        <strong>3.</strong> <code>fork()</code>; falhou → fecha o pipe, libera o envp, retorna inválido.</div>
       </div>
       <div class="func-section">
-        <div class="func-label">O processo pai — o que faz após o fork</div>
-        <div class="func-text">Fecha a ponta de escrita do pipeOut (<code>pipeOut[1]</code>) — só o filho escreve nele. Libera o envp (<code>freeEnvp()</code>). Seta <code>pipeOut[0]</code> como non-blocking com <code>fcntl(fd, F_SETFL, O_NONBLOCK)</code>. Preenche e retorna a struct <code>CgiProcess</code> com valid=true. Não há <code>pipeIn</code> — o body foi entregue ao filho via arquivo em disco, sem necessidade de escrever no stdin por poll.</div>
+        <div class="func-label">O processo filho — execCgiChild()</div>
+        <div class="func-text">Função estática que nunca retorna, chamada no filho depois de fechar a ponta de leitura do pipe. Em ordem: <strong>(a)</strong> fecha todos os fds de <code>ctx.fdsToClose</code> (o CGI não herda sockets do servidor nem de outros clientes); <strong>(b)</strong> abre <code>reqBodyPath</code> (ou <code>/dev/null</code> se não há body) e faz <code>dup2</code> para o stdin; <strong>(c)</strong> <code>dup2</code> da ponta de escrita do pipe para o stdout; <strong>(d)</strong> <code>chdir</code> para o diretório do script — caminhos relativos dentro do script funcionam; para script com caminho relativo, o script vira só o nome do arquivo e um interpretador relativo é reescrito com <code>../</code> para continuar válido depois do <code>chdir</code>; <strong>(e)</strong> <code>execve()</code>. Se falhar, escreve <code>Status: 500</code> no stdout, libera o envp e termina com <code>std::exit(1)</code>.</div>
+      </div>
+<div class="code-block">
+        <div class="code-file">CgiHandler.cpp — execCgiChild() — preparação dos fds</div>
+        <pre><span class="kw">for</span> (<span class="type">size_t</span> i = <span class="num">0</span>; i &lt; ctx.fdsToClose.<span class="fn">size</span>(); ++i)
+    <span class="fn">close</span>(ctx.fdsToClose[i]);
+<span class="type">int</span> bodyFd = -<span class="num">1</span>;
+<span class="kw">if</span> (!reqBodyPath.<span class="fn">empty</span>())
+    bodyFd = <span class="fn">open</span>(reqBodyPath.<span class="fn">c_str</span>(), O_RDONLY);
+<span class="kw">if</span> (bodyFd &lt; <span class="num">0</span>)
+    bodyFd = <span class="fn">open</span>(<span class="str">"/dev/null"</span>, O_RDONLY);
+<span class="kw">if</span> (bodyFd &gt;= <span class="num">0</span>) {
+    <span class="fn">dup2</span>(bodyFd, STDIN_FILENO);          <span class="cmt">// stdin = body em disco (ou /dev/null)</span>
+    <span class="fn">close</span>(bodyFd);
+}
+<span class="fn">dup2</span>(pipeWrite, STDOUT_FILENO);          <span class="cmt">// stdout = ponta de escrita do pipe</span>
+<span class="fn">close</span>(pipeWrite);</pre>
+      </div>
+      <div class="func-section">
+        <div class="func-label">O processo pai — depois do fork</div>
+        <div class="func-text">Fecha a ponta de escrita (<code>pipeOut[1]</code>), libera o envp e coloca <code>pipeOut[0]</code> em modo não-bloqueante com <code>fcntl(fd, F_SETFL, O_NONBLOCK)</code>. Se isso falhar, fecha o pipe, mata o filho (<code>SIGKILL</code>), dá <code>waitpid</code> e retorna inválido. Em sucesso devolve <code>CgiProcess { pid, pipeOut, valid = true }</code>. Não há arquivo de saída aqui: o WebServ lê o pipe pelo <code>poll()</code> e decide para onde vai a saída.</div>
       </div>
       <div class="box box-why">
-        Usar o arquivo em disco (<code>reqBodyPath</code>) em vez de um pipe de entrada elimina a necessidade de monitorar um <code>pipeIn</code> no loop do poll() — não há mais <code>handleCgiWrite()</code>. O arquivo já existe completo antes do fork, o processo filho abre-o e lê diretamente. Isso simplifica a máquina de estados e evita que o pai precise alimentar o stdin do filho em chunks não-bloqueantes.
+        O body em arquivo (em vez de um pipe de entrada) dispensa um pipe de entrada a monitorar no <code>poll()</code>: o arquivo já está completo antes do fork, e o filho lê quando e como quiser, sem o pai alimentar o stdin em pedaços não-bloqueantes. Fechar os fds herdados evita que um CGI lento segure sockets de outros clientes abertos.
       </div>
       <div class="box box-syntax">
-        <strong><code>dup2(oldfd, newfd)</code></strong> — duplica <code>oldfd</code> para o número <code>newfd</code>. Se <code>newfd</code> já estava aberto, fecha-o primeiro. Após <code>dup2(bodyFd, STDIN_FILENO)</code>, tanto <code>bodyFd</code> quanto <code>STDIN_FILENO(0)</code> apontam para o mesmo arquivo em disco. O <code>close(bodyFd)</code> depois remove o fd original, deixando só o STDIN_FILENO — que é o que o execve usa.
-      </div>
-      <div class="box box-syntax">
-        <strong><code>_exit(1)</code> vs <code>exit(1)</code></strong> — <code>exit()</code> chama os destructors de objetos estáticos, flush dos buffers e handlers registrados com <code>atexit()</code>. No processo filho após fork, isso poderia fechar fds que o pai ainda usa ou dar flush duplo. <code>_exit()</code> termina imediatamente sem nada disso — é o correto em processos filhos após fork.
-      </div>
-      <div class="box box-syntax">
-        <strong><code>O_CREAT | O_EXCL</code></strong> — combinação que cria o arquivo e falha se já existir. Sem <code>O_EXCL</code>, <code>O_CREAT</code> silenciosamente abriria um arquivo existente. Com <code>O_EXCL</code>, é atômico: criação e verificação de unicidade numa única syscall, sem race condition.
+        <strong><code>dup2(oldfd, newfd)</code></strong> — faz <code>newfd</code> apontar para o mesmo arquivo que <code>oldfd</code> (fechando <code>newfd</code> antes, se estava aberto). Depois de <code>dup2(bodyFd, STDIN_FILENO)</code> o <code>close(bodyFd)</code> remove só o fd original; o <code>STDIN_FILENO</code> continua apontando para o arquivo — é ele que o interpretador herda no <code>execve</code>.
       </div>
     </div>
   </div>
 </div>
 
 <!-- ══════════════════════════════ -->
-<div class="section" id="s9">
+<div class="section" id="s13">
   <div class="sec-head">
-    <span class="sec-num">09</span>
-    <span class="sec-title">CgiHandler — finishCgi() e parseCgiHeaders()</span>
+    <span class="sec-num">13</span>
+    <span class="sec-title">CgiHandler — findHeaderEnd(), applyHeaders() e freeEnvp()</span>
     <span class="sec-file">CgiHandler.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="type">CgiResult</span> CgiHandler::<span class="name">finishCgi</span>(<span class="type">int</span> <span class="param">tmpFd</span>, <span class="kw">const</span> <span class="type">char*</span> <span class="param">tmpPath</span>, <span class="type">size_t</span> <span class="param">totalOutput</span>)
+      <span class="kw">static bool</span> CgiHandler::<span class="name">findHeaderEnd</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">output</span>, <span class="type">size_t</span> &amp;<span class="param">headerEnd</span>, <span class="type">size_t</span> &amp;<span class="param">bodyStart</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Recebe de quem / quando</div>
-        <div class="func-text">Chamada por <code>WebServ::finishCgi(clientFd)</code> quando o pipe de saída do CGI fecha (leitura retorna 0 ou negativo em <code>handleCgiRead()</code>). Recebe o fd do arquivo temporário (aberto para escrita), o path do mesmo arquivo e o total de bytes escritos nele.</div>
-      </div>
-      <div class="func-section">
-        <div class="func-label">Por que fecha e reabre o tmpFd</div>
-        <div class="func-text">O tmpFd foi aberto em modo <code>O_RDWR</code> e estava sendo usado para escrita (<code>write(tmpFd, ...)</code> em <code>handleCgiRead()</code>). O cursor de arquivo está no final. Fechar e reabrir em <code>O_RDONLY</code> reposiciona o cursor no início de forma explícita — e também é a alternativa obrigatória pois <code>lseek()</code> é uma função proibida pelo subject da 42. O <code>close()</code> do fd original seguido de <code>open(tmpPath, O_RDONLY)</code> garante que a leitura começa exatamente do byte 0.</div>
-      </div>
-      <div class="func-section">
-        <div class="func-label">Estratégia de leitura dos headers CGI</div>
-        <div class="func-text">Lê os primeiros 8192 bytes do arquivo em <code>headerBuf</code>. Busca <code>\r\n\r\n</code> (e fallback para <code>\n\n</code> porque alguns CGIs usam só <code>\n</code>). Esse separador divide os headers CGI do body. Chama <code>parseCgiHeaders()</code> para extrair Status e Content-Type. Calcula <code>bodyOffset</code> = posição após o separador. Calcula <code>bodySize</code> = totalOutput - bodyOffset.</div>
-      </div>
-      <div class="code-block">
-        <div class="code-file">CgiHandler.cpp — finishCgi() — cálculo do offset</div>
-        <pre><span class="type">size_t</span> <span class="var">headerEnd</span> = headerChunk.<span class="fn">find</span>(<span class="str">"\r\n\r\n"</span>);
-<span class="type">size_t</span> <span class="var">headerSepLen</span> = <span class="num">4</span>;
-<span class="kw">if</span> (<span class="var">headerEnd</span> == <span class="type">std::string</span>::npos) {
-    <span class="var">headerEnd</span> = headerChunk.<span class="fn">find</span>(<span class="str">"\n\n"</span>);
-    <span class="var">headerSepLen</span> = <span class="num">2</span>;                   <span class="cmt">// CGI usa só \n (Unix puro)</span>
-}
-<span class="type">size_t</span> <span class="var">bodyOffset</span> = <span class="num">0</span>;
-<span class="kw">if</span> (<span class="var">headerEnd</span> != <span class="type">std::string</span>::npos) {
-    <span class="fn">parseCgiHeaders</span>(...);
-    <span class="var">bodyOffset</span> = <span class="var">headerEnd</span> + <span class="var">headerSepLen</span>; <span class="cmt">// início do body no arquivo</span>
-}
-<span class="var">result</span>.bodySize = totalOutput > <span class="var">bodyOffset</span> ? totalOutput - <span class="var">bodyOffset</span> : <span class="num">0</span>;
-<span class="var">result</span>.fileStartOffset = <span class="var">bodyOffset</span>; <span class="cmt">// o Client vai pular esses bytes via read() antes de servir</span>
-<span class="var">result</span>.useFile = <span class="kw">true</span>;
-<span class="var">result</span>.tmpFilePath = <span class="var">tmpPath</span>;</pre>
-      </div>
-      <div class="func-section">
-        <div class="func-label">O que o WebServ faz com o CgiResult</div>
-        <div class="func-text">Usa <code>result.statusCode</code> e <code>result.contentType</code> para chamar <code>client->setFileResponse(header, tmpFilePath, bodySize, fileStartOffset, true)</code>. O Client, ao servir, lê o arquivo temporário pulando os primeiros <code>fileStartOffset</code> bytes (os headers CGI) via loop de <code>read()</code> — sem usar <code>lseek()</code>, que é proibido pelo subject da 42. O arquivo temporário é deletado no destrutor do Client com <code>std::remove(tmpPath)</code>.</div>
+        <div class="func-label">Onde terminam os headers do CGI</div>
+        <div class="func-text">Procura o <code>\r\n\r\n</code> e o <code>\n\n</code> (scripts Unix costumam usar só <code>\n</code>) e fica com o que aparece <em>primeiro</em>. Devolve onde os headers terminam (<code>headerEnd</code>) e onde o body começa (<code>bodyStart</code>: +4 ou +2). <code>false</code> se nenhum separador apareceu ainda. O WebServ chama isso a cada pedaço lido do pipe, em <code>appendCgiOutput()</code>, enquanto acumula os headers em memória; o body que vem depois vai direto para um arquivo temporário.</div>
       </div>
     </div>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">static void</span> <span class="name">parseCgiHeaders</span>(<span class="param">headerChunk</span>, <span class="param">headerEnd</span>, <span class="param">statusCode</span>, <span class="param">statusMessage</span>, <span class="param">contentType</span>)
+      <span class="kw">static bool</span> CgiHandler::<span class="name">applyHeaders</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">headerBlock</span>, <span class="type">HttpResponse</span> &amp;<span class="param">res</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">O que parseia</div>
-        <div class="func-text">Extrai apenas dois campos dos headers CGI: <code>Status:</code> e <code>Content-Type:</code>. O <code>Status:</code> tem o formato <code>Status: 200 OK</code> — divide pelo primeiro espaço para separar code de message. Suporta CGIs que usam <code>\n</code> simples ou <code>\r\n</code> detectando qual separador de linha está presente. Se não encontrar <code>Status:</code>, mantém os defaults "200 OK". Antes de retornar, normaliza os três campos extraídos removendo qualquer <code>\r</code> ou <code>\n</code> residual do final do valor — proteção contra scripts CGI que não fecham os headers exatamente com a sequência de separador esperada.</div>
+        <div class="func-label">O que faz</div>
+        <div class="func-text">Lê o bloco de headers linha a linha e aplica no <code>HttpResponse</code> (por isso o <code>class HttpResponse;</code> forward-declared em <code>CgiHandler.hpp</code>). Começa com padrão 200 e <code>text/html</code>. Regras: <strong><code>Status:</code></strong> vira a linha de status (<code>setStatus(code, frase)</code>; código fora de 100–599 → falha); <strong><code>Content-Type:</code></strong> vira <code>setContentType</code>; <strong><code>Content-Length</code> e <code>Connection</code></strong> são ignorados — o servidor recalcula; qualquer outro header (incluindo <code>Location</code> e <code>Set-Cookie</code>) é repassado com <code>addHeader()</code>. Se houver <code>Location</code> sem <code>Status</code>, o status vira <strong>302</strong>. Retorna <code>false</code> para linha sem <code>:</code> ou com nome vazio.</div>
+      </div>
+<div class="code-block">
+        <div class="code-file">CgiHandler.cpp — applyHeaders() — final</div>
+        <pre>        <span class="kw">else</span> <span class="kw">if</span> (lower == <span class="str">"content-type"</span>)
+            res.<span class="fn">setContentType</span>(value);
+        <span class="kw">else</span> <span class="kw">if</span> (lower != <span class="str">"content-length"</span> &amp;&amp; lower != <span class="str">"connection"</span>) {
+            <span class="kw">if</span> (lower == <span class="str">"location"</span>)
+                hasLocation = <span class="kw">true</span>;
+            res.<span class="fn">addHeader</span>(name, value);
+        }
+    }
+    <span class="kw">if</span> (hasLocation &amp;&amp; !hasStatus)
+        res.<span class="fn">setStatus</span>(<span class="num">302</span>);
+    <span class="kw">return</span> (<span class="kw">true</span>);</pre>
+      </div>
+      <div class="func-section">
+        <div class="func-label">O que o WebServ faz com isso — WebServ::finishCgi()</div>
+        <div class="func-text">Nota: <code>finishCgi()</code> é um método do <strong>WebServ</strong>, não do CgiHandler. Quando o pipe fechou, o filho saiu e a <code>FileQueue</code> terminou de gravar a saída: se o CGI foi morto por sinal ou saiu com código diferente de 0, ou houve erro de leitura → <strong>500</strong>. Senão cria um <code>HttpResponse</code> novo e chama <code>applyHeaders()</code>; sem headers ou com header inválido → <strong>502</strong>. Se o CGI produziu body (<code>cgiBodySize &gt; 0</code>), <code>res-&gt;setFileBody(cgiTmpPath, cgiBodySize)</code> serve o arquivo temporário como uma resposta de arquivo qualquer; depois <code>respond()</code>.</div>
       </div>
     </div>
   </div>
@@ -908,100 +1240,109 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Por que é necessário e como funciona</div>
-        <div class="func-text">Cada entrada do envp foi alocada com <code>new char[]</code>. Após o <code>execve()</code> no filho, o sistema libera toda a memória do processo. No pai, depois de chamar fork, o envp não é mais necessário — deve ser liberado. Se o fork falhar, deve ser liberado na hora. Se o buildEnvp falhar a meio, libera o que já foi alocado. Itera o vector e chama <code>delete[]</code> em cada ponteiro não-nulo, depois faz <code>clear()</code>.</div>
+        <div class="func-label">Por que é necessário</div>
+        <div class="func-text">Cada entrada do envp foi alocada com <code>new char[]</code>. No pai, depois do <code>fork</code>, o envp não é mais necessário e deve ser liberado; se <code>fork()</code> falhar, ou se <code>buildEnvp</code> falhar a meio, também. No filho, <code>execCgiChild</code> só o libera se o <code>execve</code> falhar. Itera o vector, dá <code>delete[]</code> em cada ponteiro não-nulo e termina com <code>clear()</code>.</div>
       </div>
       <div class="box box-warn">
-        O <code>NULL</code> que termina o envp é empurrado diretamente como <code>envp.push_back(NULL)</code> — não é alocado com new. Por isso o loop faz <code>if (envp[i])</code> antes de deletar — o NULL do final seria deletado de um endereço nulo, causando undefined behavior.
+        O <code>NULL</code> que fecha o envp é empurrado diretamente com <code>envp.push_back(NULL)</code> — não foi alocado com <code>new</code>. O <code>if (envp[i])</code> do loop simplesmente pula esse último slot.
       </div>
     </div>
   </div>
 </div>
 
 <!-- ══════════════════════════════ -->
-<div class="section" id="s10">
+<div class="section" id="s14">
   <div class="sec-head">
-    <span class="sec-num">10</span>
-    <span class="sec-title">Fluxo completo do módulo HTTP — do texto cru à resposta</span>
+    <span class="sec-num">14</span>
+    <span class="sec-title">Fluxo completo do módulo HTTP — dos headers à resposta</span>
   </div>
 
   <div class="func">
     <div class="func-sig"><span class="name">Caminho 1 — requisição estática (GET /index.html)</span></div>
     <div class="func-body">
       <div class="chain">
-        <span class="ch blue">recv() acumula buffer no Client</span>
+        <span class="ch blue">recv() acumula headerBuffer até \r\n\r\n</span>
         <span class="arr">→</span>
-        <span class="ch">isRequestComplete() = true</span>
+        <span class="ch purple">new HttpRequest(headerBuffer)</span>
         <span class="arr">→</span>
-        <span class="ch purple">new HttpRequest(buffer)</span>
+        <span class="ch">isValid()? senão respondError(errorCode)</span>
         <span class="arr">→</span>
-        <span class="ch">parseRequestLine() parseHeader() ×N</span>
+        <span class="ch red">begin() → findLocation "/" → GET → handleGet()</span>
         <span class="arr">→</span>
-        <span class="ch red">generateResponse(req, srv, sessions)</span>
+        <span class="ch">stat() → serveFile() → setFileBody()</span>
         <span class="arr">→</span>
-        <span class="ch">location match "/" → GET → handleGet()</span>
+        <span class="ch yellow">BODY_NONE</span>
         <span class="arr">→</span>
-        <span class="ch">stat() S_ISREG → isFileResponse=true</span>
-        <span class="arr">→</span>
-        <span class="ch green">buildResponseString() = só o header</span>
-        <span class="arr">→</span>
-        <span class="ch blue">Client::setFileResponse() → envia em chunks</span>
+        <span class="ch green">respond(): header + arquivo em blocos</span>
       </div>
     </div>
   </div>
 
   <div class="func">
-    <div class="func-sig"><span class="name">Caminho 2 — requisição CGI (GET /cgi-bin/hello.py)</span></div>
+    <div class="func-sig"><span class="name">Caminho 2 — requisição CGI (POST /cgi-bin/hello.py)</span></div>
     <div class="func-body">
       <div class="chain">
-        <span class="ch purple">new HttpRequest(buffer)</span>
+        <span class="ch purple">new HttpRequest()</span>
         <span class="arr">→</span>
-        <span class="ch red">generateResponse()</span>
+        <span class="ch red">begin()</span>
         <span class="arr">→</span>
-        <span class="ch">location /cgi-bin/ → cgi_ext .py bate</span>
+        <span class="ch">findCgiScript() acha .py → cgiScriptPath/ExecPath/PathInfo</span>
         <span class="arr">→</span>
-        <span class="ch yellow">needsCgi=true, retorna ""</span>
+        <span class="ch yellow">BODY_CGI</span>
         <span class="arr">→</span>
-        <span class="ch blue">WebServ detecta needsCgi</span>
+        <span class="ch blue">body → FileQueue → reqTmpPath</span>
         <span class="arr">→</span>
-        <span class="ch">CgiHandler::startCgi()</span>
+        <span class="ch">files.idle() → WebServ::startCgi()</span>
         <span class="arr">→</span>
-        <span class="ch">buildEnvp() + fork() + dup2() + execve()</span>
+        <span class="ch">CgiHandler::startCgi(): buildEnvp + fork + execCgiChild</span>
         <span class="arr">→</span>
-        <span class="ch">só pipeOut entra no pollfds</span>
+        <span class="ch">só pipeOut entra no poll()</span>
         <span class="arr">→</span>
-        <span class="ch">handleCgiRead() → read(stdout) → write(tmp)</span>
+        <span class="ch">appendCgiOutput(): findHeaderEnd() + body em tmp</span>
         <span class="arr">→</span>
-        <span class="ch">pipe fecha → CgiHandler::finishCgi()</span>
+        <span class="ch">WebServ::finishCgi() → applyHeaders()</span>
         <span class="arr">→</span>
-        <span class="ch">parseCgiHeaders() → CgiResult</span>
-        <span class="arr">→</span>
-        <span class="ch green">client.setFileResponse(tmp) → POLLOUT → envia</span>
+        <span class="ch green">setFileBody(tmp) → respond()</span>
       </div>
     </div>
   </div>
 
   <div class="func">
-    <div class="func-sig"><span class="name">Caminho 3 — upload de arquivo (POST /uploads/)</span></div>
+    <div class="func-sig"><span class="name">Caminho 3 — upload multipart (POST /uploads/)</span></div>
     <div class="func-body">
       <div class="chain">
-        <span class="ch purple">new HttpRequest(buffer)</span>
+        <span class="ch purple">new HttpRequest()</span>
         <span class="arr">→</span>
-        <span class="ch">isChunked? → decodeChunkedBody()</span>
+        <span class="ch red">begin(): POST permitido, upload_store → beginUpload()</span>
         <span class="arr">→</span>
-        <span class="ch red">generateResponse()</span>
+        <span class="ch">UploadSink + MultipartParser(boundary)</span>
         <span class="arr">→</span>
-        <span class="ch">location /uploads/ → POST → handlePost()</span>
+        <span class="ch yellow">BODY_UPLOAD</span>
         <span class="arr">→</span>
-        <span class="ch">parse multipart → extrai boundary</span>
+        <span class="ch blue">consumeBody() → feedUpload() por bloco</span>
         <span class="arr">→</span>
-        <span class="ch">encontra \r\n\r\n do part → fileStart</span>
+        <span class="ch">beginPart / partData / endPart → FileQueue</span>
         <span class="arr">→</span>
-        <span class="ch">encontra próximo boundary → fileEnd</span>
+        <span class="ch">files.idle() → finish() → finishUpload()</span>
         <span class="arr">→</span>
-        <span class="ch">ofstream.write() → arquivo salvo</span>
+        <span class="ch green">201 Created + Location</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig"><span class="name">Caminho 4 — erro antecipado (POST grande demais em /uploads/)</span></div>
+    <div class="func-body">
+      <div class="chain">
+        <span class="ch purple">new HttpRequest()</span>
         <span class="arr">→</span>
-        <span class="ch green">201 Created</span>
+        <span class="ch red">begin(): contentLength &gt; maxBodySize</span>
+        <span class="arr">→</span>
+        <span class="ch">setErrorResponse(413)</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">BODY_NONE</span>
+        <span class="arr">→</span>
+        <span class="ch green">respond() sem ler o body</span>
       </div>
     </div>
   </div>
@@ -1009,14 +1350,16 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
   <table class="detail">
     <thead><tr><th>Atributo HttpResponse</th><th>Setado onde</th><th>Usado onde</th></tr></thead>
     <tbody>
-      <tr><td>statusCode / statusMessage</td><td>generateResponse(), handleGet/Post/Delete, setErrorResponse()</td><td>buildResponseHeader()</td></tr>
-      <tr><td>body</td><td>handleGet (autoindex), handlePost, setErrorResponse(), sessões</td><td>buildResponseString() — concatenado após header</td></tr>
-      <tr><td>contentType</td><td>handleGet (por extensão), setErrorResponse()</td><td>buildResponseHeader()</td></tr>
-      <tr><td>isFileResponse</td><td>handleGet (arquivo regular)</td><td>buildResponseString() — retorna só header; Client lê o arquivo</td></tr>
-      <tr><td>filePath / fileSize</td><td>handleGet</td><td>Client::setFileResponse() para servir em chunks</td></tr>
-      <tr><td>needsCgi / cgiScriptPath / cgiExecPath</td><td>generateResponse() — detecção de extensão</td><td>WebServ::handleClientRead() → CgiHandler::startCgi()</td></tr>
-      <tr><td>redirectUrl</td><td>generateResponse() — location com redirect</td><td>buildResponseHeader() — header Location:</td></tr>
-      <tr><td>cookies</td><td>addCookie() — no bloco de sessão</td><td>buildResponseHeader() — Set-Cookie: ×N</td></tr>
+      <tr><td>statusCode / statusMessage</td><td>setStatus(), setErrorResponse()</td><td>buildResponseHeader()</td></tr>
+      <tr><td>body</td><td>handleSession, listDirectory, finishUpload, handleDelete, setErrorResponse()</td><td>buildResponseString() — concatenado após o header</td></tr>
+      <tr><td>contentType</td><td>serveFile (por extensão), listDirectory, setErrorResponse, applyHeaders</td><td>buildResponseHeader()</td></tr>
+      <tr><td>isFileResponse / filePath / fileSize</td><td>setFileBody() — via serveFile() ou WebServ::finishCgi()</td><td>WebServ::respond() abre o arquivo e o envia em blocos</td></tr>
+      <tr><td>cgiScriptPath / cgiExecPath / cgiScriptName / cgiPathInfo</td><td>begin() — detecção de CGI</td><td>WebServ::startCgi() → CgiHandler::startCgi()</td></tr>
+      <tr><td>redirectUrl</td><td>begin() (redirect), finishSessionLogin(), finishUpload()</td><td>buildResponseHeader() — header Location:</td></tr>
+      <tr><td>extraHeaders</td><td>addHeader() — Allow do 405, headers do CGI</td><td>buildResponseHeader()</td></tr>
+      <tr><td>cookies</td><td>addCookie() — em finishSessionLogin()</td><td>buildResponseHeader() — Set-Cookie: ×N</td></tr>
+      <tr><td>action / maxBodySize / location</td><td>begin()</td><td>finish(), getMaxBodySize(), beginUpload(), finishUpload()</td></tr>
+      <tr><td>uploadSink / parser</td><td>beginUpload()</td><td>feedUpload(), endUpload(), finishUpload(); liberados no destrutor</td></tr>
     </tbody>
   </table>
 

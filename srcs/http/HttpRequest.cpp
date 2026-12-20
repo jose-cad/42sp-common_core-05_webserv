@@ -1,12 +1,15 @@
 #include "HttpRequest.hpp"
 #include <sstream>
 #include <vector>
+#include <cctype>
 
 HttpRequest::HttpRequest(const std::string &rawData) {
 	method = "";
-	uri = "";
+	path = "";
+	query = "";
+	target = "";
 	version = "";
-	valid = false;
+	errorCode = 400;
 	size_t headerEnd = rawData.find("\r\n\r\n");
 	std::string headerPart;
 	if (headerEnd != std::string::npos) {
@@ -21,20 +24,48 @@ HttpRequest::HttpRequest(const std::string &rawData) {
 			line.erase(line.length() - 1);
 		parseRequestLine(line);
 	}
-	while (std::getline(stream, line)) {
+	while (errorCode == 0 && std::getline(stream, line)) {
 		if (!line.empty() && line[line.length() - 1] == '\r')
 			line.erase(line.length() - 1);
 		parseHeader(line);
 	}
+	if (errorCode == 0 && version == "HTTP/1.1" && !hasHeader("host"))
+		errorCode = 400;
 }
 
 HttpRequest::~HttpRequest() {}
 
-static std::string sanitizeUri(const std::string &uri) {
-	size_t queryPos = uri.find('?');
-	std::string path = (queryPos == std::string::npos) ? uri : uri.substr(0, queryPos);
-	std::string query = (queryPos == std::string::npos) ? "" : uri.substr(queryPos);
+static int hexValue(char c) {
+	if (c >= '0' && c <= '9')
+		return (c - '0');
+	if (c >= 'a' && c <= 'f')
+		return (c - 'a' + 10);
+	if (c >= 'A' && c <= 'F')
+		return (c - 'A' + 10);
+	return (-1);
+}
 
+// Decodes %XX sequences; malformed escapes and %00 make the path invalid.
+static bool decodePath(const std::string &raw, std::string &decoded) {
+	decoded.clear();
+	for (size_t i = 0; i < raw.length(); ++i) {
+		if (raw[i] != '%') {
+			decoded += raw[i];
+			continue;
+		}
+		if (i + 2 >= raw.length())
+			return (false);
+		int high = hexValue(raw[i + 1]);
+		int low = hexValue(raw[i + 2]);
+		if (high < 0 || low < 0 || (high == 0 && low == 0))
+			return (false);
+		decoded += static_cast<char>(high * 16 + low);
+		i += 2;
+	}
+	return (true);
+}
+
+static std::string sanitizePath(const std::string &path) {
 	std::string result;
 	std::vector<std::string> parts;
 	size_t pos = 0;
@@ -69,9 +100,17 @@ static std::string sanitizeUri(const std::string &uri) {
 		if (path.length() > 1 && path[path.length() - 1] == '/')
 			result += "/";
 	}
-	return (result + query);
+	return (result);
 }
 
+static std::string toLower(const std::string &str) {
+	std::string result = str;
+	for (size_t i = 0; i < result.length(); ++i)
+		result[i] = std::tolower(static_cast<unsigned char>(result[i]));
+	return (result);
+}
+
+// Sets errorCode: 400 malformed line, 414 target over MAX_TARGET, 505 version other than 1.0/1.1.
 void HttpRequest::parseRequestLine(const std::string &line) {
 	std::istringstream stream(line);
 	std::string tempMethod, tempUri, tempVersion;
@@ -82,35 +121,70 @@ void HttpRequest::parseRequestLine(const std::string &line) {
 		return;
 	if (tempMethod.empty() || tempMethod.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos)
 		return;
+	if (tempUri.length() > MAX_TARGET) {
+		errorCode = 414;
+		return;
+	}
 	if (tempUri.empty() || tempUri[0] != '/')
 		return;
-	if (tempVersion.find("HTTP/") != 0)
+	if (tempVersion.length() != 8 || tempVersion.compare(0, 5, "HTTP/") != 0
+		|| !std::isdigit(tempVersion[5]) || tempVersion[6] != '.' || !std::isdigit(tempVersion[7]))
+		return;
+	if (tempVersion != "HTTP/1.1" && tempVersion != "HTTP/1.0") {
+		errorCode = 505;
+		return;
+	}
+	size_t queryPos = tempUri.find('?');
+	std::string decodedPath;
+	if (!decodePath(tempUri.substr(0, queryPos), decodedPath))
 		return;
 	method = tempMethod;
-	uri = sanitizeUri(tempUri);
+	target = tempUri;
+	path = sanitizePath(decodedPath);
+	if (queryPos != std::string::npos)
+		query = tempUri.substr(queryPos + 1);
 	version = tempVersion;
-	valid = true;
+	errorCode = 0;
 }
 
+// Header names are stored in lowercase; a line without a valid name makes the request invalid.
 void HttpRequest::parseHeader(const std::string &line) {
 	size_t colon = line.find(':');
-	if (colon != std::string::npos) {
-		std::string key = line.substr(0, colon);
-		std::string value = line.substr(colon + 1);
-		size_t start = value.find_first_not_of(" \t");
-		if (start != std::string::npos) {
-			value = value.substr(start);
-		}
-		headers[key] = value;
+	if (colon == std::string::npos || colon == 0
+		|| line.find_first_of(" \t") < colon) {
+		errorCode = 400;
+		return;
 	}
+	std::string key = toLower(line.substr(0, colon));
+	std::string value = line.substr(colon + 1);
+	size_t start = value.find_first_not_of(" \t");
+	size_t end = value.find_last_not_of(" \t");
+	if (start == std::string::npos)
+		value = "";
+	else
+		value = value.substr(start, end - start + 1);
+	if (headers.count(key) && (key == "content-length" || key == "host")
+		&& headers[key] != value) {
+		errorCode = 400;
+		return;
+	}
+	headers[key] = value;
 }
 
 const std::string &HttpRequest::getMethod() const {
 	return (method);
 }
 
-const std::string &HttpRequest::getUri() const {
-	return (uri);
+const std::string &HttpRequest::getPath() const {
+	return (path);
+}
+
+const std::string &HttpRequest::getQuery() const {
+	return (query);
+}
+
+const std::string &HttpRequest::getTarget() const {
+	return (target);
 }
 
 const std::string &HttpRequest::getVersion() const {
@@ -122,11 +196,26 @@ const std::map<std::string, std::string> &HttpRequest::getHeaders() const {
 }
 
 bool HttpRequest::isValid() const {
-	return (valid);
+	return (errorCode == 0);
+}
+
+int HttpRequest::getErrorCode() const {
+	return (errorCode);
+}
+
+bool HttpRequest::hasHeader(const std::string &name) const {
+	return (headers.find(toLower(name)) != headers.end());
+}
+
+std::string HttpRequest::getHeader(const std::string &name) const {
+	std::map<std::string, std::string>::const_iterator it = headers.find(toLower(name));
+	if (it == headers.end())
+		return ("");
+	return (it->second);
 }
 
 std::string HttpRequest::getCookie(const std::string &name) const {
-	std::map<std::string, std::string>::const_iterator it = headers.find("Cookie");
+	std::map<std::string, std::string>::const_iterator it = headers.find("cookie");
 	if (it == headers.end())
 		return ("");
 	std::string cookieHeader = it->second;

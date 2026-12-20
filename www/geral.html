@@ -105,6 +105,7 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
 </head>
 <body>
 
+
 <div class="topbar">
   <div class="topbar-title">webserv <span>// guia de estudo</span></div>
   <nav class="topbar-nav">
@@ -114,7 +115,7 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
     <a href="#s3">Requisição</a>
     <a href="#s4">Resposta</a>
     <a href="#s5">CGI</a>
-    <a href="#s6">Escrita</a>
+    <a href="#s6">Envio</a>
     <a href="#s7">Config</a>
     <a href="#s8">Decisões</a>
   </nav>
@@ -135,17 +136,19 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🏗</span><span class="flow-title">As 9 classes do projeto</span></div>
+    <div class="flow-head"><span class="flow-icon">🏗</span><span class="flow-title">As 11 classes do projeto</span></div>
     <div class="flow-body">
-      <p><strong style="color:var(--green)">Config</strong> → lê e valida o webserv.conf. Produz uma lista de <strong style="color:var(--blue)">ServerConfig</strong>.</p>
-      <p><strong style="color:var(--blue)">ServerConfig</strong> → representa um bloco <code>server {}</code>. Guarda porta, nome, error_pages, client_max_body_size e uma lista de <strong style="color:var(--cyan)">LocationConfig</strong>.</p>
-      <p><strong style="color:var(--cyan)">LocationConfig</strong> → representa um bloco <code>location {}</code>. Guarda root, index, métodos, CGI (ext+path), redirect, autoindex, upload_store, client_max_body_size.</p>
-      <p><strong style="color:var(--yellow)">WebServ</strong> → o motor. Tem o loop com poll(), aceita conexões, despacha leitura/escrita, gerencia CGI. Mantém o mapa de sessões.</p>
-      <p><strong style="color:var(--orange)">Client</strong> → representa uma conexão aberta. Acumula headers no buffer e body em arquivo temporário (<code>reqTmpFd</code>). Guarda o estado da resposta e os fds do CGI.</p>
-      <p><strong style="color:var(--purple)">HttpRequest</strong> → parse do texto cru da requisição (headers + request line). Produz método, URI, versão, headers.</p>
-      <p><strong style="color:var(--red)">HttpResponse</strong> → gera a resposta. Decide se é arquivo, redirect, CGI ou erro. Constrói o header HTTP. Implementa sessões.</p>
-      <p><strong style="color:var(--muted2)">CgiHandler</strong> → faz fork+execve. Alimenta o CGI com o body via arquivo tmp (stdin redirecionado). Lê saída via pipe. Monta variáveis de ambiente.</p>
-      <p><strong style="color:var(--muted2)">SocketUtils</strong> → helper estático. Cria socket TCP, faz bind/listen, seta O_NONBLOCK, aumenta SO_RCVBUF/SO_SNDBUF.</p>
+      <p><strong style="color:var(--green)">Config</strong> → lê o webserv.conf com um parser <strong>estrito</strong> (qualquer erro vira exceção "Config error at line N"). Produz uma lista de <strong style="color:var(--blue)">ServerConfig</strong>.</p>
+      <p><strong style="color:var(--blue)">ServerConfig</strong> → representa um bloco <code>server {}</code>. Guarda os <code>listen</code> (host:porta), server_name, error_pages (já carregadas em memória no boot), client_max_body_size, client_timeout e uma lista de <strong style="color:var(--cyan)">LocationConfig</strong>.</p>
+      <p><strong style="color:var(--cyan)">LocationConfig</strong> → representa um bloco <code>location {}</code>. Guarda root, index, métodos, interpretadores CGI (por extensão), redirect, autoindex, upload_store, client_max_body_size.</p>
+      <p><strong style="color:var(--yellow)">WebServ</strong> → o motor. Tem o loop com <strong>um único</strong> poll(), aceita conexões, faz todo recv/send/read/write depois do poll(), dirige a máquina de estados de cada Client e gerencia o CGI. Mantém o mapa de sessões.</p>
+      <p><strong style="color:var(--orange)">Client</strong> → uma conexão aberta, <strong>sem fazer I/O</strong>. Guarda o estado (<code>READING_HEADERS → READING_BODY → FLUSHING_BODY → CGI_RUNNING → SENDING</code>), o buffer de headers, o decoder do body (Content-Length ou chunked), o buffer de envio e os dados do CGI.</p>
+      <p><strong style="color:var(--green)">FileQueue</strong> → fila de dados esperando para ir a arquivos regulares (body de CGI, uploads, saída do CGI). Só grava quando o poll() diz que o arquivo está pronto para escrita (<code>POLLOUT</code>).</p>
+      <p><strong style="color:var(--purple)">HttpRequest</strong> → parse do bloco de headers (request line + headers). Produz método, path já decodificado e sanitizado, query, versão, headers e um código de erro (400/414/505) se algo estiver inválido. Não conhece o body.</p>
+      <p><strong style="color:var(--red)">HttpResponse</strong> → decide a resposta assim que os headers chegam (<code>begin()</code>) e a termina quando o body acabou (<code>finish()</code>). Escolhe entre arquivo, redirect, CGI, upload ou erro e constrói o header HTTP. Implementa as sessões.</p>
+      <p><strong style="color:var(--muted2)">MultipartParser</strong> → parser incremental de <code>multipart/form-data</code>: recebe o body em blocos de qualquer tamanho e entrega cada parte a um <code>MultipartSink</code> (no projeto, o <code>UploadSink</code> do upload).</p>
+      <p><strong style="color:var(--muted2)">CgiHandler</strong> → faz pipe+fork+execve, monta as variáveis de ambiente, acha o fim dos headers do CGI (<code>findHeaderEnd</code>) e os aplica na resposta (<code>applyHeaders</code>). Não lê nem escreve nada em loop: quem lê o pipe é o WebServ.</p>
+      <p><strong style="color:var(--muted2)">SocketUtils</strong> → helper estático. Cria o socket de listen (SO_REUSEADDR, buffers de 1MB, bind, listen), seta O_NONBLOCK e dá a hora atual.</p>
     </div>
   </div>
 
@@ -166,24 +169,28 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
       <div class="dia-box yellow">WebServ</div>
       <div class="dia-arrow">→ contém →</div>
       <div class="dia-box orange">map&lt;fd, Client*&gt;</div>
+      <div class="dia-arrow">→ cada Client tem →</div>
+      <div class="dia-box green">FileQueue files</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box yellow">WebServ::handleClientRead</div>
+      <div class="dia-box yellow">WebServ::onHeadersComplete</div>
       <div class="dia-arrow">→ cria →</div>
       <div class="dia-box purple">HttpRequest</div>
       <div class="dia-arrow">→ passa para →</div>
-      <div class="dia-box red">HttpResponse::generateResponse</div>
+      <div class="dia-box red">HttpResponse::begin</div>
+      <div class="dia-arrow">→ devolve →</div>
+      <div class="dia-box orange">BodyAction</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box red">HttpResponse seta needsCgi=true</div>
-      <div class="dia-arrow">→ WebServ chama →</div>
-      <div class="dia-box">CgiHandler::startCgi(bodyTmpFile)</div>
+      <div class="dia-box red">begin() devolve BODY_CGI</div>
+      <div class="dia-arrow">→ body vai para arquivo; depois WebServ::startCgi chama →</div>
+      <div class="dia-box">CgiHandler::startCgi</div>
       <div class="dia-arrow">→ fork+execve →</div>
       <div class="dia-box">processo filho</div>
     </div>
   </div>
 
-  <div class="note"><strong>Regra de ouro:</strong> WebServ é o único dono do poll(). Ninguém mais chama recv/send/read/write em socket sem ter passado pelo poll() antes.</div>
+  <div class="note"><strong>Regra de ouro:</strong> WebServ é o único dono do poll(). Socket, pipe de CGI e arquivo regular só recebem recv/send/read/write depois que o poll() os reportou prontos — e no máximo uma operação por fd a cada volta do loop. Nenhum código no projeto usa <code>errno</code>: o valor de retorno decide (<code>&lt;= 0</code> encerra a conexão).</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
@@ -197,13 +204,14 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">1️⃣</span><span class="flow-title">main() — ponto de entrada</span><span class="flow-file">srcs/main.cpp</span></div>
     <div class="flow-body">
-      <p>Registra o handler de SIGINT (<code>WebServ::signalHandler</code>) que seta <code>isRunning = false</code> — o loop para limpo. Também ignora SIGPIPE (<code>signal(SIGPIPE, SIG_IGN)</code>) para não crashar ao escrever em socket fechado.</p>
-      <p>Valida que argc == 2. Cria <code>Config</code>, chama <code>config.load(argv[1])</code>. Cria <code>WebServ</code> com a config. Chama <code>setupServers()</code>. Chama <code>run()</code>.</p>
-      <p>Tudo dentro de try/catch — qualquer exceção lançada no startup imprime o erro e retorna 1.</p>
+      <p>Registra <code>WebServ::signalHandler</code> para SIGINT e SIGTERM — ele só seta <code>isRunning = 0</code> e o loop para limpo. Ignora SIGPIPE (<code>signal(SIGPIPE, SIG_IGN)</code>) para não morrer ao escrever em socket fechado. Chama <code>srand()</code> (usado nos ids de sessão).</p>
+      <p>Valida os argumentos: mais de um imprime <code>Usage</code> e retorna 1; sem argumento usa <code>webserv.conf</code> como caminho padrão. Descobre o diretório de trabalho com <code>findWorkingDir(envp)</code> — lê <code>PWD</code> do ambiente e só confia nele se for o mesmo inode de "." (getcwd não é permitido no projeto). Cria <code>Config</code> e chama <code>config.load(configPath, cwd)</code>. Cria <code>WebServ</code>, chama <code>setupServers()</code> e <code>run()</code>.</p>
+      <p>Tudo dentro de try/catch — qualquer exceção no startup (config inválida, porta ocupada) imprime <code>Fatal Error: ...</code> e retorna 1.</p>
     </div>
     <div class="chain">
       <span class="fn">main()</span><span class="arr">→</span>
-      <span class="fn yellow">signal(SIGINT) + SIG_IGN(SIGPIPE)</span><span class="arr">→</span>
+      <span class="fn yellow">signal(SIGINT, SIGTERM) + SIG_IGN(SIGPIPE)</span><span class="arr">→</span>
+      <span class="fn">findWorkingDir()</span><span class="arr">→</span>
       <span class="fn">Config::load()</span><span class="arr">→</span>
       <span class="fn">WebServ::setupServers()</span><span class="arr">→</span>
       <span class="fn">WebServ::run()</span>
@@ -211,39 +219,42 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">2️⃣</span><span class="flow-title">Config::load() — lê o arquivo de configuração</span><span class="flow-file">srcs/config/Config.cpp</span></div>
+    <div class="flow-head"><span class="flow-icon">2️⃣</span><span class="flow-title">Config::load() — lê e valida o arquivo de configuração</span><span class="flow-file">srcs/config/Config.cpp</span></div>
     <div class="flow-body">
-      <p>Abre o arquivo com <code>std::ifstream</code>. Lê linha por linha. Para cada linha: remove comentários (<code>stripComment</code>), tokeniza (<code>tokenize</code>).</p>
-      <p>Quando encontra <code>server {</code> → chama <code>parseServerBlock()</code> que preenche um <code>ServerConfig</code>. Dentro do server block, quando encontra <code>location /path {</code> → chama <code>parseLocationBlock()</code> que preenche um <code>LocationConfig</code>.</p>
-      <p>O parser não impõe restrição sobre o número de porta — vários blocos <code>server {}</code> podem declarar o mesmo <code>listen</code>, o que é o que permite virtual hosting por nome (server_names diferentes compartilhando a mesma porta). O resultado é um <code>vector&lt;ServerConfig&gt;</code> com tudo preenchido.</p>
+      <p>Abre o arquivo com <code>std::ifstream</code> e lê com <code>nextLine()</code>: tira comentários (<code>#</code>), separa em tokens e remove o <code>;</code> final. Um <code>;</code> no meio da linha é erro.</p>
+      <p>Só aceita <code>server {</code> no nível de cima → <code>parseServerBlock()</code> preenche um <code>ServerConfig</code>. Dentro dele, <code>location /path {</code> → <code>parseLocationBlock()</code> preenche um <code>LocationConfig</code>.</p>
+      <p>O parser é <strong>estrito</strong>: diretiva desconhecida, número errado de argumentos, <code>;</code> faltando, diretiva duplicada, método que não seja GET/POST/DELETE, <code>autoindex</code> diferente de on/off, <code>upload_store</code> que não é diretório, <code>cgi_ext</code> sem <code>cgi_path</code>, bloco não fechado — tudo lança <code>Config error at line N: ...</code> e o servidor nem sobe.</p>
+      <p>Depois de cada server, <code>validateServer()</code> exige ao menos um <code>listen</code>, um root para cada location (exceto redirects) e <strong>lê cada error_page para a memória</strong> — servir página de erro nunca abre arquivo. No final, <code>validateAll()</code> recusa dois servers com o mesmo host:porta e o mesmo <code>server_name</code>, e conflito entre endereço curinga e específico na mesma porta.</p>
+      <p>Vários <code>server {}</code> na mesma porta com <code>server_name</code> diferentes são permitidos — é o virtual hosting por nome. <code>listen</code> aceita <code>porta</code> ou <code>host:porta</code> (host resolvido com <code>getaddrinfo</code>, só IPv4).</p>
     </div>
     <div class="chain">
       <span class="fn">Config::load()</span><span class="arr">→</span>
-      <span class="fn">stripComment()</span><span class="arr">→</span>
-      <span class="fn">tokenize()</span><span class="arr">→</span>
+      <span class="fn">nextLine()</span><span class="arr">→</span>
       <span class="fn">parseServerBlock()</span><span class="arr">→</span>
-      <span class="fn">parseLocationBlock()</span>
+      <span class="fn">parseLocationBlock()</span><span class="arr">→</span>
+      <span class="fn">validateServer()</span><span class="arr">→</span>
+      <span class="fn">validateAll()</span>
     </div>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">3️⃣</span><span class="flow-title">WebServ::setupServers() — abre os sockets de listen</span><span class="flow-file">srcs/server/WebServ.cpp</span></div>
     <div class="flow-body">
-      <p>Itera sobre os <code>ServerConfig</code>. Para cada um chama <code>SocketUtils::createListeningSocket(port)</code>.</p>
-      <p>Esse helper faz: <code>socket()</code> → <code>setsockopt(SO_REUSEADDR)</code> → aumenta SO_RCVBUF/SO_SNDBUF para 1MB → <code>bind()</code> → <code>listen(SOMAXCONN)</code> → <code>setNonBlocking()</code>.</p>
-      <p>O fd retornado é salvo em <code>serverSockets[listenFd] = port</code> e adicionado ao array <code>pollfds</code> com evento <code>POLLIN</code>.</p>
-      <p>Tudo dentro de try/catch individual — se uma porta falhar, as outras continuam.</p>
+      <p>Percorre os <code>listen</code> de cada <code>ServerConfig</code>. Para cada par host:porta ainda não aberto chama <code>SocketUtils::createListeningSocket(addr, port)</code> — dois servers no mesmo host:porta compartilham um único socket.</p>
+      <p>Esse helper faz: <code>socket(SOCK_STREAM | SOCK_CLOEXEC)</code> → <code>setsockopt(SO_REUSEADDR)</code> → aumenta SO_RCVBUF/SO_SNDBUF para 1MB → <code>bind()</code> → <code>listen(SOMAXCONN)</code> → <code>setNonBlocking()</code>.</p>
+      <p>O fd retornado é guardado em <code>serverSockets[listenFd]</code> (um <code>ListenAddress</code> com host, porta e endereço). Não existe mais um array <code>pollfds</code> persistente: o conjunto do poll é remontado a cada volta do loop.</p>
+      <p>Qualquer falha é <strong>fatal</strong>: vira <code>runtime_error("host:porta: motivo")</code> e o main() encerra com erro.</p>
     </div>
     <div class="chain">
       <span class="fn">setupServers()</span><span class="arr">→</span>
       <span class="fn cyan">SocketUtils::createListeningSocket()</span><span class="arr">→</span>
       <span class="fn">socket() bind() listen()</span><span class="arr">→</span>
       <span class="fn">setNonBlocking()</span><span class="arr">→</span>
-      <span class="fn green">addPollFd(listenFd, POLLIN)</span>
+      <span class="fn green">serverSockets[listenFd]</span>
     </div>
   </div>
 
-  <div class="why">O servidor usa O_NONBLOCK em todos os fds porque o poll() precisa saber quando o fd está pronto — se os fds fossem bloqueantes, um único recv() lento travaria todas as outras conexões. Com non-blocking, se não há dados o recv retorna imediatamente e o loop continua.</div>
+  <div class="why">Todos os fds são O_NONBLOCK porque um único accept/recv/send/read bloqueante travaria todas as outras conexões. O poll() diz quando vale a pena tentar; o O_NONBLOCK garante que, mesmo assim, uma operação nunca prende o loop.</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
@@ -257,47 +268,102 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🔁</span><span class="flow-title">O coração do servidor — while(isRunning)</span><span class="flow-file">WebServ::run()</span></div>
     <div class="flow-body">
-      <p>O loop tem três fases por iteração:</p>
-      <p><strong style="color:var(--muted2)">Fase 0 — Limpeza do pollfds:</strong> antes do poll(), remove entradas com fd == -1 (fds marcados como removidos pelos handlers anteriores).</p>
-      <p><strong style="color:var(--yellow)">Fase 1 — Timeout de CGI:</strong> itera sobre todos os clientes e verifica <code>isCgiTimedOut()</code>. Se ultrapassou <strong>30s</strong> → mata o processo (<code>kill(SIGKILL)</code> + <code>waitpid</code>) → fecha pipes e tmp → prepara resposta 504 → coloca o fd do cliente em POLLOUT.</p>
-      <p><strong style="color:var(--blue)">Fase 2 — Processar revents:</strong> itera sobre o array pollfds. Categoriza cada fd pronto em tipos e despacha para o handler correto. Não usa break — itera sobre todos os fds prontos de uma vez (o tamanho do loop é capturado antes em <code>size_t size = pollfds.size()</code>).</p>
+      <p>Cada iteração do loop tem quatro fases:</p>
+      <p><strong style="color:var(--muted2)">Fase 1 — Montar o conjunto do poll:</strong> <code>buildPollSet()</code> limpa e remonta os vetores <code>pollfds</code> e <code>slots</code> a partir do estado atual de todas as conexões. Para cada fd há um <code>Slot</code> paralelo que diz de que tipo ele é (<code>SLOT_LISTEN</code>, <code>SLOT_CLIENT</code>, <code>SLOT_CGI_PIPE</code>, <code>SLOT_FILE_WRITE</code>, <code>SLOT_FILE_READ</code>) e a qual cliente pertence (<code>clientFd</code> + <code>clientId</code>).</p>
+      <p><strong style="color:var(--yellow)">Fase 2 — poll():</strong> o <strong>único</strong> poll() do programa. Timeout de 1000 ms; cai para 10 ms quando algum CGI já fechou a saída mas ainda não terminou (para dar <code>waitpid</code> logo).</p>
+      <p><strong style="color:var(--blue)">Fase 3 — Despachar os eventos:</strong> para cada <code>pollfd</code> com <code>revents != 0</code> chama <code>handleEvent()</code> dentro de try/catch. Se uma exceção escapar, <code>handleFailure()</code> responde 500 (se nada foi enviado ainda) ou derruba só aquela conexão — o servidor continua. Depois chama <code>progress()</code> nos clientes que esperam um CGI terminar.</p>
+      <p><strong style="color:var(--red)">Fase 4 — Timeouts:</strong> <code>checkTimeouts()</code> roda no máximo uma vez por segundo (a hora tem resolução de segundo).</p>
     </div>
   </div>
 
   <div class="diagram">
-    <div class="diagram-title">Categorização dos fds dentro do loop</div>
+    <div class="diagram-title">Eventos que buildPollSet() registra para cada conexão</div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box yellow">fd pronto</div>
-      <div class="dia-arrow">→ está em serverSockets? →</div>
-      <div class="dia-box green">SIM + POLLIN → acceptNewConnection(fd)</div>
+      <div class="dia-box green">socket de listen</div>
+      <div class="dia-arrow">→ sempre →</div>
+      <div class="dia-box green">POLLIN</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box yellow">fd pronto</div>
-      <div class="dia-arrow">→ está em cgiPipeToClient? →</div>
-      <div class="dia-box purple">SIM (fd == cgiPipeOut) + POLLIN|HUP|ERR → handleCgiRead(fd)</div>
+      <div class="dia-box blue">socket do cliente</div>
+      <div class="dia-arrow">→ hasPendingSend() →</div>
+      <div class="dia-box blue">POLLOUT</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box yellow">fd pronto</div>
-      <div class="dia-arrow">→ else (cliente) →</div>
-      <div class="dia-box blue">POLLIN → handleClientRead(fd)</div>
+      <div class="dia-box blue">socket do cliente</div>
+      <div class="dia-arrow">→ READING_HEADERS, SENDING, ou READING_BODY com files não cheia →</div>
+      <div class="dia-box blue">POLLIN</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box" style="opacity:0;width:5rem"></div>
-      <div class="dia-arrow" style="opacity:0">→</div>
-      <div class="dia-box blue">POLLOUT → handleClientWrite(fd)</div>
+      <div class="dia-box orange">arquivo a gravar (files.pendingFd())</div>
+      <div class="dia-arrow">→ há dado na fila →</div>
+      <div class="dia-box orange">POLLOUT</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box" style="opacity:0;width:5rem"></div>
-      <div class="dia-arrow" style="opacity:0">→</div>
-      <div class="dia-box red">POLLERR/HUP/NVAL → removeClient(fd)</div>
+      <div class="dia-box cyan">arquivo da resposta (responseFd)</div>
+      <div class="dia-arrow">→ needsFileRead() →</div>
+      <div class="dia-box cyan">POLLIN</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box purple">pipe de saída do CGI (cgiPipe)</div>
+      <div class="dia-arrow">→ aberto e files não cheia →</div>
+      <div class="dia-box purple">POLLIN</div>
     </div>
   </div>
 
-  <div class="note"><strong>Sem break após handlers:</strong> o loop usa um índice fixo (<code>size_t size = pollfds.size()</code> capturado antes de iterar) e marca fds removidos com <code>fd = -1</code> em vez de erase imediato — assim pode processar múltiplos fds prontos por iteração do while sem UB.</div>
+  <div class="diagram">
+    <div class="diagram-title">handleEvent() — para onde cada fd pronto vai</div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box yellow">SLOT_LISTEN</div>
+      <div class="dia-arrow">→ POLLIN →</div>
+      <div class="dia-box green">acceptNewConnection(fd)</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box yellow">SLOT_CLIENT</div>
+      <div class="dia-arrow">→ POLLERR|POLLNVAL →</div>
+      <div class="dia-box red">removeClient()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box" style="opacity:0;width:5rem"></div>
+      <div class="dia-arrow">→ POLLOUT com dado pendente (e SENDING, ou sem POLLIN) →</div>
+      <div class="dia-box blue">handleClientWrite()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box" style="opacity:0;width:5rem"></div>
+      <div class="dia-arrow">→ senão, POLLIN →</div>
+      <div class="dia-box blue">handleClientRead()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box" style="opacity:0;width:5rem"></div>
+      <div class="dia-arrow">→ senão, POLLHUP →</div>
+      <div class="dia-box red">removeClient()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box yellow">SLOT_CGI_PIPE</div>
+      <div class="dia-arrow">→</div>
+      <div class="dia-box purple">handleCgiRead()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box yellow">SLOT_FILE_WRITE</div>
+      <div class="dia-arrow">→</div>
+      <div class="dia-box orange">handleFileWrite()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box yellow">SLOT_FILE_READ</div>
+      <div class="dia-arrow">→</div>
+      <div class="dia-box cyan">handleFileRead()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box green">em qualquer caso, no fim</div>
+      <div class="dia-arrow">→ se o cliente ainda existe →</div>
+      <div class="dia-box green">progress(client)</div>
+    </div>
+  </div>
 
-  <div class="note"><strong>Sem handleCgiWrite:</strong> o body da requisição é escrito em arquivo temporário (<code>reqTmpPath</code>) pelo Client antes do CGI ser lançado. O processo filho recebe esse arquivo via stdin (<code>dup2(bodyFd, STDIN_FILENO)</code>). Não existe mais pipe de entrada para o CGI — apenas um pipe de saída (<code>cgiPipeOut</code>).</div>
+  <div class="note"><strong>Uma operação por fd por volta:</strong> o <code>if / else if</code> de <code>handleEvent()</code> garante no máximo um <code>recv</code> <em>ou</em> um <code>send</code> por cliente a cada poll(). Como o conjunto é remontado do zero, não existe mais "marcar fd = -1 e limpar depois": um cliente removido simplesmente não aparece no próximo conjunto.</div>
 
-  <div class="why">Só um poll() no loop inteiro porque o subject exige isso. O design de marcar fds com -1 em vez de erase imediato permite ao loop processar múltiplos eventos por ciclo sem invalidar iteradores.</div>
+  <div class="note"><strong>Por que o Slot guarda o <code>clientId</code>:</strong> depois de <code>removeClient()</code> o número do fd pode ser reaproveitado por uma conexão nova. <code>findClient(fd, id)</code> compara o id e ignora eventos velhos que apontariam para o cliente errado.</div>
+
+  <div class="why">Só um poll() no loop inteiro porque o subject exige isso — e ele vigia ao mesmo tempo sockets, pipes de CGI e arquivos regulares, com POLLIN e POLLOUT. Remontar o conjunto a cada volta é o que permite ligar e desligar eventos conforme o estado (ex.: parar de ler o body de um cliente enquanto a fila de escrita em disco está cheia).</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
@@ -305,198 +371,263 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   <div class="ch-head">
     <span class="ch-num">03</span>
     <span class="ch-title">Chegada de uma Requisição</span>
-    <span class="ch-sub">acceptNewConnection → handleClientRead → HttpRequest</span>
+    <span class="ch-sub">acceptNewConnection → handleClientRead → onHeadersComplete → consumeBody</span>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🤝</span><span class="flow-title">acceptNewConnection() — nova conexão TCP</span><span class="flow-file">WebServ::acceptNewConnection()</span></div>
     <div class="flow-body">
-      <p>Chama <code>accept(serverFd, ...)</code>. Se retornar um fd válido: seta non-blocking com <code>SocketUtils::setNonBlocking()</code>, aumenta buffers do socket novo (1MB recv/send), cria <code>new Client(clientFd, serverFd)</code>, salva em <code>clients[clientFd]</code>, adiciona ao pollfds com <code>POLLIN</code>.</p>
-      <p>A partir desse momento o fd do novo cliente entra no loop e será processado nas próximas iterações.</p>
+      <p>Chama <code>accept(serverFd, ...)</code>. Se falhar, simplesmente retorna. Se retornar um fd: seta non-blocking com <code>SocketUtils::setNonBlocking()</code> (se falhar, fecha o fd), aumenta os buffers do socket novo (1MB recv/send), calcula o IP remoto e cria <code>new Client(clientFd, serverFd, ++nextClientId, ip)</code> em <code>clients[clientFd]</code>.</p>
+      <p>O Client nasce em <code>READING_HEADERS</code>. Não há "adicionar ao poll": na próxima volta o <code>buildPollSet()</code> já o inclui.</p>
     </div>
     <div class="chain">
       <span class="fn">acceptNewConnection()</span><span class="arr">→</span>
       <span class="fn">accept()</span><span class="arr">→</span>
       <span class="fn cyan">setNonBlocking()</span><span class="arr">→</span>
-      <span class="fn orange">new Client()</span><span class="arr">→</span>
-      <span class="fn green">addPollFd(clientFd, POLLIN)</span>
+      <span class="fn orange">new Client(READING_HEADERS)</span>
     </div>
   </div>
+
+  <table class="states">
+    <thead><tr><th>Estado do Client</th><th>Entra em</th><th>O que acontece nele</th></tr></thead>
+    <tbody>
+      <tr><td>READING_HEADERS</td><td>construtor</td><td>recv() acumula bytes em <code>headerBuffer</code> até achar <code>\r\n\r\n</code></td></tr>
+      <tr><td>READING_BODY</td><td>onHeadersComplete()</td><td>recv() alimenta o decoder do body (Content-Length ou chunked) e <code>consumeBody()</code> envia cada bloco ao destino</td></tr>
+      <tr><td>FLUSHING_BODY</td><td>bodyComplete()</td><td>body inteiro recebido; espera a FileQueue terminar de gravar em disco (<code>files.idle()</code>)</td></tr>
+      <tr><td>CGI_RUNNING</td><td>startCgi()</td><td>processo filho rodando; o pipe é lido em <code>handleCgiRead()</code> e a saída vai para disco</td></tr>
+      <tr><td>SENDING</td><td>respond()</td><td>resposta enfileirada em <code>sendBuffer</code>; <code>handleClientWrite()</code> envia, <code>handleFileRead()</code> traz mais corpo do arquivo</td></tr>
+    </tbody>
+  </table>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">📥</span><span class="flow-title">handleClientRead() — dados chegando</span><span class="flow-file">WebServ::handleClientRead()</span></div>
     <div class="flow-body">
-      <p><strong>1.</strong> Chama <code>recv(clientFd, buffer, 65536, 0)</code>. Se retornar 0 → cliente fechou → <code>removeClient()</code>. Se negativo com errno != EAGAIN → erro → <code>removeClient()</code>.</p>
-      <p><strong>2.</strong> Se dados chegaram: <code>client->appendRequest(buffer, bytesRead)</code> — acumula headers no <code>requestBuffer</code> e body em arquivo temporário (<code>reqTmpFd</code>).</p>
-      <p><strong>3.</strong> Chama <code>client->isRequestComplete()</code> para verificar se já temos a requisição inteira.</p>
-      <p><strong>4.</strong> Verifica tamanho: <code>client->isRequestTooLarge(maxBody)</code> — se passou do limite → resposta 413 → POLLOUT.</p>
-      <p><strong>5.</strong> Verifica Expect: 100-continue — se <code>isHeadersParsed() &amp;&amp; getNeeds100Continue() &amp;&amp; !getHasSent100Continue()</code> e a requisição ainda não está completa → envia <code>HTTP/1.1 100 Continue</code> e seta <code>sending100Continue = true</code>.</p>
-      <p><strong>6.</strong> Se a requisição está completa → constrói <code>HttpRequest</code> (a partir do <code>requestBuffer</code> que contém apenas os headers) → chama <code>HttpResponse::generateResponse(req, server, sessions, reqTmpPath, reqBodyWritten)</code>. Passa o caminho do arquivo tmp com o body.</p>
-      <p><strong>7.</strong> Se <code>res.needsCgiExec()</code> → chama <code>CgiHandler::startCgi()</code> passando o arquivo tmp do body como stdin do CGI. Registra <code>cgiPipeOut</code> no pollfds com POLLIN.</p>
+      <p><strong>1.</strong> Chama <code>recv(client.fd, buffer, 256KB, 0)</code> — uma vez. Se o retorno for <code>&lt;= 0</code> → <code>removeClient()</code>. Sem consultar errno: 0 (cliente fechou) e -1 (erro) fecham do mesmo jeito. Única exceção: recv 0 enquanto a resposta ainda está sendo enviada marca <code>inputClosed = true</code> e deixa o envio terminar.</p>
+      <p><strong>2.</strong> Em <code>SENDING</code> o que chegar é lido e descartado (para que fechar a conexão depois de uma resposta antecipada não gere reset).</p>
+      <p><strong>3.</strong> Em <code>READING_BODY</code> → <code>consumeBody()</code> com os bytes recebidos.</p>
+      <p><strong>4.</strong> Em <code>READING_HEADERS</code> → anexa a <code>headerBuffer</code> e procura <code>\r\n\r\n</code> (só nos últimos 3 bytes antigos + os novos). Sem o fim dos headers e buffer acima de <code>MAX_HEADER_SIZE</code> (16KB) → resposta <strong>431</strong>. Achou → separa os headers do que sobrou (começo do body) e chama <code>onHeadersComplete()</code>.</p>
     </div>
     <div class="chain">
-      <span class="fn">recv()</span><span class="arr">→</span>
-      <span class="fn orange">appendRequest()</span><span class="arr">→</span>
-      <span class="fn orange">isRequestComplete()</span><span class="arr">→</span>
-      <span class="fn orange">isRequestTooLarge()</span><span class="arr">→</span>
-      <span class="fn purple">HttpRequest(requestBuffer)</span><span class="arr">→</span>
-      <span class="fn red">generateResponse(reqTmpPath)</span>
+      <span class="fn">recv()</span><span class="arr">→ &lt;= 0 →</span>
+      <span class="fn red">removeClient()</span><span class="arr">|</span>
+      <span class="fn orange">headerBuffer.append()</span><span class="arr">→ achou \r\n\r\n →</span>
+      <span class="fn yellow">onHeadersComplete()</span><span class="arr">ou, em READING_BODY →</span>
+      <span class="fn yellow">consumeBody()</span>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🔍</span><span class="flow-title">Client::isRequestComplete() — quando parar de acumular?</span><span class="flow-file">srcs/server/Client.cpp</span></div>
+    <div class="flow-head"><span class="flow-icon">🔍</span><span class="flow-title">onHeadersComplete() — headers prontos, decide o destino do body</span><span class="flow-file">WebServ::onHeadersComplete()</span></div>
     <div class="flow-body">
-      <p>Primeiro verifica se já encontrou <code>\r\n\r\n</code> (fim dos headers). Se não, ainda não temos nem os headers — retorna false.</p>
-      <p>Quando os headers chegaram (<code>headersParsed = true</code>): lê <code>Content-Length</code> e <code>Transfer-Encoding: chunked</code>. Se há body: abre um arquivo temporário (<code>/tmp/webserv_req_PID_TIME_N</code>) e escreve nele o body inicial que veio junto com os headers. Dados subsequentes de <code>appendRequest()</code> vão direto para esse arquivo — <strong>não ficam em memória</strong>.</p>
-      <p>Se Content-Length: requisição completa quando <code>reqBodyWritten >= contentLength</code>.</p>
-      <p>Se chunked: o parser <code>processChunkedBody()</code> decodifica os chunks em tempo real e escreve no arquivo tmp. Completo quando chunk de tamanho 0 é encontrado (<code>requestComplete = true</code>).</p>
-      <p>Se não há body: requisição completa ao receber os headers.</p>
-      <p>Detecta o header <code>Expect: 100-continue</code> → seta <code>needs100Continue = true</code>.</p>
+      <p><strong>1.</strong> Cria o <code>HttpRequest</code> com o bloco de headers e escolhe o <code>ServerConfig</code> via <code>getServerForRequest()</code>. Se <code>!isValid()</code> → <code>respondError(getErrorCode())</code> (400, 414 ou 505).</p>
+      <p><strong>2.</strong> Framing do body: <code>Transfer-Encoding</code> diferente de <code>chunked</code> → 501; chunked → <code>client.chunked = true</code>. Senão, <code>Content-Length</code> precisa ser só dígitos (vazio, longo demais ou com lixo → 400). Transfer-Encoding vence Content-Length.</p>
+      <p><strong>3.</strong> Cria o <code>HttpResponse</code> e chama <code>begin(req, server, sessions, contentLength, files)</code>. Ele decide tudo o que dá para decidir só com os headers e devolve um <code>BodyAction</code> (capítulo 04). <code>BODY_NONE</code> → <code>respond()</code> na hora, sem esperar body.</p>
+      <p><strong>4.</strong> Se a ação é <code>BODY_CGI</code> e há body: abre <code>/tmp/webserv_req_&lt;hora&gt;_&lt;n&gt;</code> (O_EXCL, 0600) e registra na FileQueue (<code>files.start</code>). Se não conseguir abrir → 500.</p>
+      <p><strong>5.</strong> Se há body e o header é <code>Expect: 100-continue</code> → enfileira <code>HTTP/1.1 100 Continue</code> no <code>sendBuffer</code>; ele sai como qualquer envio, por <code>handleClientWrite()</code>.</p>
+      <p><strong>6.</strong> Estado vira <code>READING_BODY</code>. Sem body → <code>bodyComplete()</code> direto; com bytes de body que vieram junto dos headers → <code>consumeBody()</code> com eles.</p>
     </div>
     <div class="chain">
-      <span class="fn orange">isRequestComplete()</span><span class="arr">→ busca →</span>
-      <span class="fn">\r\n\r\n</span><span class="arr">→ abre →</span>
-      <span class="fn">reqTmpFd</span><span class="arr">→ escreve body →</span>
-      <span class="fn">reqBodyWritten >= contentLength</span>
+      <span class="fn purple">HttpRequest(headerBuffer)</span><span class="arr">→</span>
+      <span class="fn">getServerForRequest()</span><span class="arr">→</span>
+      <span class="fn red">response-&gt;begin()</span><span class="arr">→ BodyAction →</span>
+      <span class="fn orange">READING_BODY</span>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">📝</span><span class="flow-title">HttpRequest — parse do texto cru</span><span class="flow-file">srcs/http/HttpRequest.cpp</span></div>
+    <div class="flow-head"><span class="flow-icon">🧩</span><span class="flow-title">consumeBody() — cada bloco do body, no destino certo</span><span class="flow-file">WebServ::consumeBody()</span></div>
     <div class="flow-body">
-      <p>O construtor recebe a string crua completa. Divide em <em>header part</em> (antes do <code>\r\n\r\n</code>) e <em>body</em>.</p>
-      <p>Se for chunked: chama <code>decodeChunkedBody()</code> — um parser que lê tamanho em hex, extrai o chunk, até chegar em chunk de tamanho 0.</p>
-      <p>Se não for chunked: lê Content-Length e corta o body no tamanho exato.</p>
-      <p><code>parseRequestLine()</code>: extrai método, URI, versão. Valida que o método é letras maiúsculas, URI começa com '/', versão começa com "HTTP/". Se qualquer coisa falhar → <code>valid = false</code>.</p>
-      <p><code>parseHeader()</code>: para cada linha restante, encontra o ':' e separa chave → valor em um <code>map&lt;string, string&gt;</code>.</p>
+      <p>Passa os bytes por <code>Client::decodeBody()</code>: com Content-Length corta no tamanho exato; com chunked o decoder (<code>decodeChunked</code>, uma máquina de estados) lê tamanho em hex, dados e trailers até o chunk 0. Chunk malformado → <strong>400</strong>.</p>
+      <p>Se <code>bodyReceived</code> passou do <code>getMaxBodySize()</code> → <strong>413</strong> (isso pega também o chunked, que não tem Content-Length para checar antes).</p>
+      <p>Depois entrega os bytes decodificados conforme o <code>BodyAction</code>: <code>BODY_CGI</code> → <code>files.append()</code> (vai para o arquivo tmp); <code>BODY_UPLOAD</code> → <code>response-&gt;feedUpload()</code>; <code>BODY_MEMORY</code> → guarda em <code>bodyHead</code> (no máximo 4096 bytes); <code>BODY_DISCARD</code> → só conta e joga fora.</p>
+      <p>Quando o decoder diz <code>BODY_DONE</code> → <code>bodyComplete()</code>: fecha o destino (<code>files.finish()</code> ou <code>endUpload()</code>) e o estado vira <code>FLUSHING_BODY</code>. O body <strong>nunca</strong> é acumulado inteiro em memória.</p>
+    </div>
+    <div class="chain">
+      <span class="fn orange">decodeBody()</span><span class="arr">→</span>
+      <span class="fn red">&gt; maxBody? 413</span><span class="arr">→</span>
+      <span class="fn">files.append() / feedUpload() / bodyHead</span><span class="arr">→ DONE →</span>
+      <span class="fn orange">bodyComplete()</span><span class="arr">→</span>
+      <span class="fn orange">FLUSHING_BODY</span>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">💽</span><span class="flow-title">FileQueue — gravar em disco só quando o poll() deixa</span><span class="flow-file">srcs/server/FileQueue.cpp</span></div>
+    <div class="flow-body">
+      <p>Escrever num arquivo regular também é I/O, então também passa pelo poll(). A <code>FileQueue</code> guarda uma fila de "jobs" (fd + caminho + dados pendentes). <code>start()</code> abre um job, <code>append()</code> só coloca bytes no buffer do último job, <code>finish()</code> marca que ele não receberá mais dados.</p>
+      <p>Se há dado esperando, <code>pendingFd()</code> devolve o fd da frente e o <code>buildPollSet()</code> o registra com <code>POLLOUT</code>. Quando o poll() o libera, <code>handleFileWrite()</code> chama <code>files.writeSome()</code>: um único <code>write()</code>; retorno <code>&lt;= 0</code> → falha → <code>stopCgi()</code> + <strong>500</strong>. Jobs terminados e já gravados têm o fd fechado.</p>
+      <p><strong>Backpressure:</strong> acima de <code>BUFFER_LIMIT</code> (1MB pendente) <code>full()</code> vira true e o <code>buildPollSet()</code> para de pedir POLLIN do socket (no body) e do pipe do CGI até o disco alcançar. <code>idle()</code> diz que nada está pendente. <code>abort()</code> fecha os fds e apaga os arquivos parciais de upload.</p>
+    </div>
+    <div class="chain">
+      <span class="fn orange">append()</span><span class="arr">→</span>
+      <span class="fn">pendingFd() ≥ 0</span><span class="arr">→ POLLOUT →</span>
+      <span class="fn orange">handleFileWrite()</span><span class="arr">→</span>
+      <span class="fn">writeSome() (1 write)</span><span class="arr">→</span>
+      <span class="fn green">idle()</span>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">📝</span><span class="flow-title">HttpRequest — parse do bloco de headers</span><span class="flow-file">srcs/http/HttpRequest.cpp</span></div>
+    <div class="flow-body">
+      <p>O construtor recebe só o texto dos headers (o body nunca passa por aqui). Começa com <code>errorCode = 400</code> e só zera se tudo estiver válido.</p>
+      <p><code>parseRequestLine()</code>: três tokens exatos; método só em letras maiúsculas; target até <code>MAX_TARGET</code> (8192, acima → <strong>414</strong>) começando com '/'; versão no formato <code>HTTP/x.y</code> — só 1.0 e 1.1 são aceitas, outras → <strong>505</strong>. Decodifica <code>%XX</code> (escape malformado ou <code>%00</code> invalida) e <code>sanitizePath()</code> resolve <code>.</code> e <code>..</code> sem deixar sair da raiz. Separa a query (depois do '?').</p>
+      <p><code>parseHeader()</code>: nome deve ser válido (sem espaço antes do ':'), é guardado em minúsculas em um <code>map&lt;string, string&gt;</code>; valor sem espaços nas pontas. <code>Content-Length</code> ou <code>Host</code> repetidos com valores diferentes → 400. Requisição HTTP/1.1 sem <code>Host</code> → 400.</p>
       <p><code>getCookie(name)</code>: lê o header Cookie e faz parse manualmente — divide por ';', encontra o par nome=valor desejado.</p>
     </div>
     <div class="chain">
-      <span class="fn purple">HttpRequest(raw)</span><span class="arr">→</span>
-      <span class="fn">find \r\n\r\n</span><span class="arr">→</span>
-      <span class="fn">decodeChunkedBody()</span><span class="arr">ou</span>
-      <span class="fn">substr(Content-Length)</span><span class="arr">→</span>
+      <span class="fn purple">HttpRequest(headers)</span><span class="arr">→</span>
       <span class="fn">parseRequestLine()</span><span class="arr">→</span>
-      <span class="fn">parseHeader() ×N</span>
+      <span class="fn">decodePath + sanitizePath</span><span class="arr">→</span>
+      <span class="fn">parseHeader() ×N</span><span class="arr">→</span>
+      <span class="fn">isValid() / getErrorCode()</span>
     </div>
   </div>
 
-  <div class="why">O Client acumula dados em vez de parsear na hora porque TCP pode fragmentar — a requisição pode chegar em vários pacotes. Só quando isRequestComplete() confirma que temos tudo é que construímos o HttpRequest. Assim garantimos que o parse sempre recebe dados completos.</div>
+  <div class="why">O Client acumula só os <em>headers</em> em memória, porque TCP pode fragmentá-los em vários pacotes e o parse precisa do bloco inteiro. O body segue outro caminho: é decodificado e entregue em streaming ao destino, então um upload de centenas de MB não pesa na RAM nem atrasa os outros clientes.</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
 <div class="chapter" id="s4">
   <div class="ch-head">
     <span class="ch-num">04</span>
-    <span class="ch-title">Geração da Resposta — HttpResponse::generateResponse()</span>
+    <span class="ch-title">Geração da Resposta — HttpResponse::begin() e finish()</span>
     <span class="ch-sub">srcs/http/HttpResponse.cpp</span>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🧭</span><span class="flow-title">generateResponse() — o grande dispatcher</span><span class="flow-file">HttpResponse::generateResponse()</span></div>
+    <div class="flow-head"><span class="flow-icon">🧭</span><span class="flow-title">begin() — decide assim que os headers chegam</span><span class="flow-file">HttpResponse::begin()</span></div>
     <div class="flow-body">
-      <p>Recebe o <code>HttpRequest</code>, o <code>ServerConfig</code> e a referência ao map de <code>sessions</code>. Toma todas as decisões de roteamento.</p>
+      <p>Recebe o <code>HttpRequest</code>, o <code>ServerConfig</code>, o <code>SessionMap</code>, o Content-Length e a <code>FileQueue</code> do cliente. Toma as decisões de roteamento <strong>antes</strong> do body existir e devolve um <code>BodyAction</code> dizendo para onde o body vai:</p>
+      <p><code>BODY_NONE</code> → resposta já pronta, não há body a esperar. <code>BODY_CGI</code> → body vai para um arquivo tmp e o CGI é executado. <code>BODY_UPLOAD</code> → body vai para arquivos em <code>upload_store</code>. <code>BODY_MEMORY</code> → body pequeno lido em memória (login de sessão). <code>BODY_DISCARD</code> → body é lido e descartado.</p>
+      <p>Depois que o body termina, o WebServ chama <code>finish()</code> para fechar a resposta.</p>
     </div>
   </div>
 
   <div class="diagram">
-    <div class="diagram-title">Fluxo de decisão dentro de generateResponse()</div>
+    <div class="diagram-title">Fluxo de decisão dentro de begin()</div>
     <div class="dia-row dia-wrap">
       <div class="dia-box blue">URI == /session_login ou /session_profile?</div>
       <div class="dia-arrow">→ SIM →</div>
-      <div class="dia-box cyan">trata sessão → retorna imediatamente</div>
+      <div class="dia-box cyan">handleSession → GET login/perfil: BODY_NONE · POST login: BODY_MEMORY</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box blue">longest-prefix match nas locations</div>
+      <div class="dia-box blue">findLocation (longest-prefix)</div>
       <div class="dia-arrow">→ não encontrou →</div>
-      <div class="dia-box red">setErrorResponse(404) → retorna</div>
+      <div class="dia-box red">setErrorResponse(404) → BODY_NONE</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box blue">location tem redirect?</div>
+      <div class="dia-box blue">location tem redirect (return)?</div>
       <div class="dia-arrow">→ SIM →</div>
-      <div class="dia-box yellow">status 301/302 + Location header → retorna</div>
+      <div class="dia-box yellow">status 3xx + Location → BODY_NONE</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box blue">método está em allowedMethods?</div>
+      <div class="dia-box blue">allowsMethod(método)?</div>
       <div class="dia-arrow">→ NÃO →</div>
-      <div class="dia-box red">setErrorResponse(405) → retorna</div>
+      <div class="dia-box red">405 + header Allow → BODY_NONE</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box blue">body maior que client_max_body_size?</div>
+      <div class="dia-box blue">Content-Length &gt; client_max_body_size (location sobrescreve server)?</div>
       <div class="dia-arrow">→ SIM →</div>
-      <div class="dia-box red">413 → retorna</div>
+      <div class="dia-box red">413 → BODY_NONE (nem lê o body)</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box blue">extensão do arquivo == cgi_ext da location?</div>
+      <div class="dia-box blue">algum segmento do path termina em extensão CGI e runsCgiFor(método)?</div>
       <div class="dia-arrow">→ SIM →</div>
-      <div class="dia-box purple">needsCgi=true + seta paths → retorna ""</div>
+      <div class="dia-box purple">guarda script/interpretador/PATH_INFO → BODY_CGI</div>
     </div>
     <div class="dia-row dia-wrap">
       <div class="dia-box blue">método?</div>
       <div class="dia-arrow">→ GET →</div>
-      <div class="dia-box green">handleGet()</div>
-    </div>
-    <div class="dia-row dia-wrap">
-      <div class="dia-box" style="opacity:0;width:5rem"></div>
-      <div class="dia-arrow">→ POST →</div>
-      <div class="dia-box orange">handlePost()</div>
+      <div class="dia-box green">handleGet() → BODY_NONE</div>
     </div>
     <div class="dia-row dia-wrap">
       <div class="dia-box" style="opacity:0;width:5rem"></div>
       <div class="dia-arrow">→ DELETE →</div>
-      <div class="dia-box red">handleDelete()</div>
+      <div class="dia-box red">handleDelete() → BODY_NONE</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box" style="opacity:0;width:5rem"></div>
+      <div class="dia-arrow">→ POST sem upload_store →</div>
+      <div class="dia-box yellow">BODY_DISCARD</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box" style="opacity:0;width:5rem"></div>
+      <div class="dia-arrow">→ POST com upload_store →</div>
+      <div class="dia-box orange">beginUpload() → BODY_UPLOAD (ou erro 400/500)</div>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🗺</span><span class="flow-title">Longest-prefix matching — como encontra a location certa</span></div>
+    <div class="flow-head"><span class="flow-icon">🗺</span><span class="flow-title">Longest-prefix matching — como encontra a location certa</span><span class="flow-file">ServerConfig::findLocation()</span></div>
     <div class="flow-body">
-      <p>Remove a barra final da URI de busca. Itera sobre todas as locations do ServerConfig. Para cada location: verifica se a URI <em>começa com</em> o path da location. Guarda a que tiver o path mais longo que casou.</p>
-      <p>Exemplo: URI <code>/cgi-bin/hello.py</code> → location <code>/</code> casa (1 char), location <code>/cgi-bin/</code> casa (8 chars) → vence <code>/cgi-bin/</code>.</p>
+      <p>Remove a barra final do path e de cada location. Para cada location verifica se o path <em>começa com</em> o dela <strong>numa fronteira de segmento</strong> (o próximo caractere é '/' ou o fim — ou a location é "/"). Guarda a que tiver o prefixo mais longo.</p>
+      <p>Exemplo: path <code>/cgi-bin/hello.py</code> → location <code>/</code> casa (1 char), <code>/cgi-bin/</code> casa (8 chars, sem a barra final) → vence <code>/cgi-bin/</code>. Já <code>/cgi-binx</code> não casa com <code>/cgi-bin</code>.</p>
     </div>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">📂</span><span class="flow-title">handleGet() — servindo arquivos e diretórios</span></div>
     <div class="flow-body">
-      <p>Chama <code>stat(targetFile)</code>. Se for diretório e <code>autoindex == true</code>: faz <code>opendir()</code> + <code>readdir()</code> e gera HTML com links. Se autoindex false e é diretório → 404.</p>
-      <p>Se for arquivo regular: seta <code>isFileResponse = true</code>, guarda o path e o tamanho. Determina Content-Type pela extensão (<code>.css</code>, <code>.png</code>, <code>.jpg</code>, default <code>text/html</code>).</p>
-      <p>Quando <code>isFileResponse = true</code>, o arquivo <strong>não é carregado na memória agora</strong> — só o header é gerado. O arquivo é servido em chunks de 64KB pelo <code>Client::getResponseData()</code> na fase de escrita.</p>
+      <p>Chama <code>stat(targetFile)</code>. Não existe → 404. Se for arquivo, <code>serveFile()</code>: se não for regular ou não tiver permissão de leitura (<code>access(R_OK)</code>) → 403; senão status 200, Content-Type pela extensão (<code>mimeType()</code>, default <code>application/octet-stream</code>) e <code>setFileBody(path, size)</code>.</p>
+      <p>Se for diretório: procura o <code>index</code> da location (ou do server) dentro dele e o serve se existir. Sem index e <code>autoindex on</code> → <code>listDirectory()</code> (opendir/readdir, nomes ordenados, links escapados com <code>htmlEscape</code>/<code>urlEncodePath</code>; se o opendir falhar → 403). Sem autoindex → 404.</p>
+      <p>Num arquivo, o conteúdo <strong>não é carregado em memória</strong>: só o header é montado agora. O corpo é lido do disco aos poucos, pelo poll(), na fase de envio (capítulo 06).</p>
     </div>
     <div class="chain">
       <span class="fn green">handleGet()</span><span class="arr">→</span>
       <span class="fn">stat()</span><span class="arr">→ dir? →</span>
-      <span class="fn">opendir() readdir()</span><span class="arr">ou arquivo →</span>
-      <span class="fn orange">isFileResponse=true</span>
+      <span class="fn">index / listDirectory()</span><span class="arr">ou arquivo →</span>
+      <span class="fn orange">serveFile() → setFileBody()</span>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">📤</span><span class="flow-title">handlePost() — upload de arquivos</span></div>
+    <div class="flow-head"><span class="flow-icon">📤</span><span class="flow-title">Upload — beginUpload(), feedUpload() e finishUpload()</span></div>
     <div class="flow-body">
-      <p>Verifica se Content-Type é <code>multipart/form-data</code>. Extrai o <code>boundary</code> do header. Busca o boundary no body, pula para o <code>\r\n\r\n</code> do part header para chegar no conteúdo do arquivo. Extrai o <code>filename</code> do Content-Disposition do part.</p>
-      <p>Determina o <code>upload_store</code> da location (ou "upload_store" como default). Abre o arquivo com <code>std::ofstream</code> e escreve o conteúdo. Retorna 201 Created.</p>
-      <p>Se não for multipart → retorna 201 com o body cru no corpo da resposta (útil para testes com curl -d).</p>
+      <p><strong>begin:</strong> <code>beginUpload()</code> cria um <code>UploadSink</code> apontando para o <code>upload_store</code> da location. Se o Content-Type é <code>multipart/form-data</code>, extrai o <code>boundary</code> (sem ele → 400) e cria um <code>MultipartParser</code>. Senão, o body cru será salvo num arquivo cujo nome é o último componente da URL (<code>safeFileName</code>) ou um nome gerado <code>upload_&lt;hora&gt;_&lt;n&gt;</code> se a URL for a própria location.</p>
+      <p><strong>durante o body:</strong> cada bloco decodificado vai para <code>feedUpload()</code> → <code>MultipartParser::feed()</code>, que chama o sink: <code>beginPart(filename)</code> cria o arquivo com <code>createUniqueFile()</code> (<code>O_CREAT|O_EXCL</code>; se já existe vira <code>nome_1.ext</code>, <code>nome_2.ext</code>... — nunca sobrescreve) e registra na FileQueue com <code>removeOnAbort = true</code>; <code>partData()</code> faz <code>queue.append()</code>; <code>endPart()</code> faz <code>queue.finish()</code>. Campos sem filename são ignorados. Nada é gravado fora do poll().</p>
+      <p><strong>finish:</strong> <code>finishUpload()</code> responde <strong>201 Created</strong> com <code>Location</code> do primeiro arquivo e uma lista de links. Se o multipart veio malformado/incompleto (400) ou não deu para criar o arquivo (500), <code>queue.abort()</code> fecha tudo e apaga os arquivos parciais.</p>
+    </div>
+    <div class="chain">
+      <span class="fn orange">beginUpload()</span><span class="arr">→</span>
+      <span class="fn">MultipartParser::feed()</span><span class="arr">→</span>
+      <span class="fn">UploadSink::beginPart / partData / endPart</span><span class="arr">→</span>
+      <span class="fn">FileQueue</span><span class="arr">→ body completo →</span>
+      <span class="fn green">finishUpload() → 201</span>
     </div>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🗑</span><span class="flow-title">handleDelete() — remoção de arquivo</span></div>
     <div class="flow-body">
-      <p>Simplesmente chama <code>unlink(targetFile)</code>. Se retornar 0 → 200 OK. Se falhar → 404 Not Found.</p>
+      <p>Faz <code>stat(targetFile)</code>: não existe → <strong>404</strong>. É um diretório ou a pasta que o contém não tem permissão de escrita/execução (<code>access(W_OK | X_OK)</code>) → <strong>403</strong>. Chama <code>std::remove(targetFile)</code>: falhou → <strong>500</strong>; sucesso → <strong>200</strong> "File Deleted Successfully".</p>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">🍪</span><span class="flow-title">Sessões — handleSession() e finish()</span></div>
+    <div class="flow-body">
+      <p><code>GET /session_login</code> devolve um formulário. <code>POST /session_login</code> retorna <code>BODY_MEMORY</code> com limite de 4096 bytes: o body é guardado em <code>bodyHead</code> e, no <code>finish()</code>, <code>finishSessionLogin()</code> lê o campo <code>username</code> (com <code>formDecode</code>), apaga sessões com mais de 1 hora, cria o id com <code>newSessionId()</code>, grava <code>user</code> e <code>created</code> no <code>SessionMap</code>, manda <code>Set-Cookie: session_id=...; Path=/; HttpOnly</code> e redireciona (302) para <code>/session_profile</code>. <code>/session_profile</code> lê o cookie e mostra o usuário (ou "Nao logado!").</p>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">🏁</span><span class="flow-title">finish() — fechando a resposta depois do body</span></div>
+    <div class="flow-body">
+      <p>Chamado por <code>progress()</code> quando o estado é <code>FLUSHING_BODY</code> e a FileQueue está <code>idle()</code> (tudo gravado) e a ação não é CGI. <code>BODY_MEMORY</code> → <code>finishSessionLogin()</code>; <code>BODY_UPLOAD</code> → <code>finishUpload()</code>; <code>BODY_DISCARD</code> → 200 com "Body received: N bytes". Depois o WebServ chama <code>respond()</code>.</p>
     </div>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🔨</span><span class="flow-title">buildResponseHeader() — construindo o header HTTP</span></div>
     <div class="flow-body">
-      <p>Monta a string: <code>HTTP/1.1 [statusCode] [statusMessage]\r\n</code> + Content-Type + Content-Length + Location (se redirect) + Set-Cookie para cada cookie + <code>Connection: close\r\n\r\n</code>.</p>
-      <p>Se for fileResponse, Content-Length usa <code>fileSize</code>. Se não, usa <code>body.length()</code>.</p>
+      <p>Monta a string: <code>HTTP/1.1 [statusCode] [statusMessage]\r\n</code> + Content-Type + Content-Length + Location (se redirect) + headers extras (<code>addHeader</code>, usados por Allow e pelos headers do CGI) + Set-Cookie para cada cookie + <code>Connection: close\r\n\r\n</code>.</p>
+      <p>Se for resposta de arquivo, Content-Length usa <code>fileSize</code> e <code>buildResponseString()</code> devolve só o header. Se não, usa <code>body.length()</code> e junta header + body.</p>
+      <p><code>setErrorResponse(code, server)</code> usa a página de erro configurada (já em memória, via <code>getErrorPageContent</code>) ou, se não houver, um HTML simples com o status.</p>
     </div>
   </div>
 
-  <div class="why">A decisão de CGI acontece em generateResponse() — ela apenas seta needsCgi=true e retorna string vazia. Quem de fato executa o CGI é o WebServ::handleClientRead() que chama CgiHandler::startCgi() logo depois. Separar "decidir" de "executar" mantém HttpResponse sem dependências de sistema (sem fork, sem pipes).</div>
+  <div class="why">begin() apenas <em>decide</em> (devolve BODY_CGI e guarda script, interpretador e PATH_INFO); quem <em>executa</em> o CGI é o WebServ::startCgi(). Separar "decidir" de "executar" mantém HttpResponse sem fork, sem pipes e sem poll — e permite decidir antes do body chegar, para mandar cada byte ao destino certo (ou recusar com 413/405 sem gastar disco).</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
@@ -504,157 +635,199 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   <div class="ch-head">
     <span class="ch-num">05</span>
     <span class="ch-title">CGI — Fork, Pipes e Execve</span>
-    <span class="ch-sub">CgiHandler → WebServ → Client</span>
+    <span class="ch-sub">WebServ → CgiHandler → Client</span>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">⚙️</span><span class="flow-title">O ciclo completo do CGI</span></div>
     <div class="flow-body">
-      <p>O CGI tem 3 fases: <strong>1)</strong> startCgi (fork+pipe — body já está em arquivo tmp), <strong>2)</strong> leitura da saída do CGI via pipe (handleCgiRead → escreve em cgiTmpFd), <strong>3)</strong> finishCgi (waitpid, parse do output CGI, envio ao cliente).</p>
-      <p><strong>Não existe handleCgiWrite</strong>: o body da requisição foi acumulado em <code>reqTmpPath</code> pelo Client. O filho CGI o recebe via stdin (dup2 do arquivo).</p>
+      <p>O CGI tem 4 fases: <strong>1)</strong> o body da requisição é gravado num arquivo tmp pela FileQueue (<code>FLUSHING_BODY</code>); <strong>2)</strong> <code>startCgi()</code> faz fork+pipe e o Client vira <code>CGI_RUNNING</code>; <strong>3)</strong> <code>handleCgiRead()</code> lê a saída do pipe — headers em memória, body para outro arquivo tmp via FileQueue; <strong>4)</strong> quando o pipe fecha e o processo terminou, <code>finishCgi()</code> monta a resposta.</p>
+      <p>Não existe pipe de entrada: o filho recebe o body por <code>stdin</code> redirecionado para o arquivo tmp. Por isso nunca há risco de o servidor travar escrevendo num pipe cheio.</p>
     </div>
   </div>
 
   <div class="diagram">
     <div class="diagram-title">Fluxo completo do CGI</div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box blue">handleClientRead detecta needsCgi=true</div>
+      <div class="dia-box blue">begin() → BODY_CGI</div>
       <div class="dia-arrow">→</div>
-      <div class="dia-box">CgiHandler::startCgi(reqTmpPath, bodySize)</div>
+      <div class="dia-box">body decodificado → files.append() → /tmp/webserv_req_*</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box">startCgi()</div>
+      <div class="dia-box orange">FLUSHING_BODY + files.idle()</div>
+      <div class="dia-arrow">→ progress() →</div>
+      <div class="dia-box">WebServ::startCgi() → CgiHandler::startCgi()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box">CgiHandler::startCgi()</div>
       <div class="dia-arrow">→ fork() →</div>
-      <div class="dia-box green">filho: dup2(reqTmpFd, STDIN) + dup2(pipeOut[1], STDOUT) + execve</div>
+      <div class="dia-box green">filho: fecha fds herdados + dup2(body, STDIN) + dup2(pipe, STDOUT) + chdir + execve</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box">startCgi()</div>
-      <div class="dia-arrow">→ pai retorna →</div>
-      <div class="dia-box orange">CgiProcess{pid, pipeOut, tmpFd, tmpPath}</div>
-    </div>
-    <div class="dia-row dia-wrap">
-      <div class="dia-box blue">handleClientRead salva proc no Client</div>
+      <div class="dia-box">pai</div>
+      <div class="dia-arrow">→ devolve →</div>
+      <div class="dia-box orange">CgiProcess{pid, pipeOut, valid}</div>
       <div class="dia-arrow">→</div>
-      <div class="dia-box purple">addPollFd(cgiPipeOut, POLLIN)</div>
+      <div class="dia-box purple">client: cgiPid, cgiPipe, state = CGI_RUNNING</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box purple">poll detecta cgiPipeOut POLLIN|HUP|ERR</div>
+      <div class="dia-box purple">poll: cgiPipe POLLIN</div>
       <div class="dia-arrow">→</div>
-      <div class="dia-box">handleCgiRead() → read(pipe) → write(cgiTmpFd)</div>
+      <div class="dia-box">handleCgiRead() → read(pipe) → appendCgiOutput()</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box purple">read() retorna 0 (CGI fechou pipe)</div>
-      <div class="dia-arrow">→</div>
-      <div class="dia-box yellow">finishCgi() → waitpid → CgiHandler::finishCgi(tmpFd) → parse headers</div>
+      <div class="dia-box">appendCgiOutput()</div>
+      <div class="dia-arrow">→ até a linha em branco: cgiHeaderBuffer · depois: →</div>
+      <div class="dia-box orange">files.append() → /tmp/webserv_cgi_*</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box yellow">client.setFileResponse(header, cgiTmpPath, bodySize, offset, deleteOnClose=true)</div>
+      <div class="dia-box purple">read() retorna &lt;= 0</div>
       <div class="dia-arrow">→</div>
-      <div class="dia-box green">setPollEvent(clientFd, POLLOUT) → handleClientWrite</div>
+      <div class="dia-box">close(pipe), cgiPipeClosed = true, files.finish()</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box yellow">progress(): waitpid(WNOHANG) == pid</div>
+      <div class="dia-arrow">→ cgiExited + files.idle() →</div>
+      <div class="dia-box yellow">finishCgi() → applyHeaders → setFileBody → respond()</div>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🍴</span><span class="flow-title">CgiHandler::startCgi() — o fork</span><span class="flow-file">srcs/http/CgiHandler.cpp</span></div>
+    <div class="flow-head"><span class="flow-icon">🍴</span><span class="flow-title">WebServ::startCgi() e CgiHandler::startCgi() — o fork</span><span class="flow-file">srcs/server/WebServ.cpp · srcs/http/CgiHandler.cpp</span></div>
     <div class="flow-body">
-      <p><strong>Antes do fork:</strong> cria apenas um pipe (<code>pipeOut[2]</code> — saída do CGI). Chama <code>buildEnvp()</code> para montar as variáveis de ambiente. Cria arquivo temporário <code>/tmp/webserv_cgi_PID_TIME_COUNTER</code> para guardar a saída do CGI (<code>proc.tmpFd</code>).</p>
-      <p><strong>Processo filho (pid==0):</strong> abre <code>reqBodyPath</code> (o arquivo tmp com o body da requisição) e faz <code>dup2(bodyFd, STDIN_FILENO)</code> — stdin vira o arquivo de body. <code>dup2(pipeOut[1], STDOUT_FILENO)</code> → stdout vira o pipe de saída. Fecha fds desnecessários. Monta argv = [cgiPath, scriptFile, NULL]. Chama <code>execve()</code>. Se execve falhar: escreve "Status: 500\r\n\r\n" no stdout e <code>_exit(1)</code>.</p>
-      <p><strong>Processo pai:</strong> fecha <code>pipeOut[1]</code> (ponta de escrita). Seta <code>pipeOut[0]</code> como non-blocking. Retorna a struct <code>CgiProcess{valid, pid, pipeOut[0], tmpFd, tmpPath}</code>. Não há pipe de entrada — sem handleCgiWrite.</p>
+      <p><strong>WebServ::startCgi:</strong> monta um <code>CgiContext</code> (script name, PATH_INFO, server name, porta, IP remoto) e a lista <code>fdsToClose</code> com todos os sockets de listen e todos os fds dos clientes (<code>collectFds</code>) — o filho não pode herdar nenhum. Chama <code>CgiHandler::startCgi(cgiPath, scriptFile, req, reqTmpPath, bodyReceived, ctx)</code> (o interpretador e o script vêm de <code>getCgiExecPath()</code> e <code>getCgiScriptPath()</code>). Se não for válido → 500. Senão guarda <code>cgiPid</code>, <code>cgiPipe</code>, <code>cgiLastOutput</code> e muda para <code>CGI_RUNNING</code>.</p>
+      <p><strong>Antes do fork:</strong> cria um único pipe (<code>pipeOut[2]</code>, saída do CGI) e chama <code>buildEnvp()</code>.</p>
+      <p><strong>Filho (pid == 0, <code>execCgiChild</code>):</strong> fecha os <code>fdsToClose</code>; abre <code>reqBodyPath</code> e faz <code>dup2(bodyFd, STDIN_FILENO)</code> (sem body, usa <code>/dev/null</code>); <code>dup2(pipe, STDOUT_FILENO)</code>; faz <code>chdir</code> para a pasta do script (caminhos relativos do script funcionam); monta argv = [interpretador, script, NULL] e chama <code>execve()</code>. Se falhar: escreve "Status: 500\r\n\r\n" no stdout e <code>exit(1)</code>.</p>
+      <p><strong>Pai:</strong> fecha a ponta de escrita, libera o envp, e seta a ponta de leitura como non-blocking (<code>fcntl(F_SETFL, O_NONBLOCK)</code>). Retorna <code>CgiProcess{pid, pipeOut, valid}</code>.</p>
     </div>
     <div class="chain">
       <span class="fn">pipe(pipeOut)</span><span class="arr">→</span>
       <span class="fn">buildEnvp()</span><span class="arr">→</span>
-      <span class="fn">open(cgiTmpPath)</span><span class="arr">→</span>
       <span class="fn yellow">fork()</span><span class="arr">→ filho →</span>
-      <span class="fn">dup2(bodyFile, STDIN) dup2(pipeOut[1], STDOUT) execve()</span>
+      <span class="fn">close(fdsToClose) dup2(body, STDIN) dup2(pipe, STDOUT) chdir execve()</span>
     </div>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🌍</span><span class="flow-title">buildEnvp() — variáveis de ambiente para o CGI</span></div>
     <div class="flow-body">
-      <p>Monta: REQUEST_METHOD, SERVER_PROTOCOL, PATH_INFO, GATEWAY_INTERFACE, REDIRECT_STATUS, SERVER_NAME, SCRIPT_FILENAME, CONTENT_LENGTH, CONTENT_TYPE, QUERY_STRING (extraída da URI após '?').</p>
-      <p>Para cada header da requisição (exceto Content-Type, Content-Length, Transfer-Encoding) adiciona <code>HTTP_NOME_HEADER=valor</code> — traços viram underscores, lowercase vira uppercase.</p>
+      <p>Monta: GATEWAY_INTERFACE, SERVER_PROTOCOL, SERVER_SOFTWARE, SERVER_NAME, SERVER_PORT, REQUEST_METHOD, REQUEST_URI, QUERY_STRING, SCRIPT_NAME, SCRIPT_FILENAME, PATH_INFO, REMOTE_ADDR, REDIRECT_STATUS e, quando há body, CONTENT_LENGTH (tamanho real decodificado) e CONTENT_TYPE.</p>
+      <p>Para cada header da requisição (exceto Content-Type, Content-Length, Transfer-Encoding) adiciona <code>HTTP_NOME_HEADER=valor</code> — traços viram underscores, minúsculas viram maiúsculas.</p>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">💾</span><span class="flow-title">handleCgiRead() → arquivo temporário → finishCgi()</span><span class="flow-file">WebServ::handleCgiRead() + CgiHandler::finishCgi()</span></div>
+    <div class="flow-head"><span class="flow-icon">💾</span><span class="flow-title">handleCgiRead() → appendCgiOutput() → finishCgi()</span><span class="flow-file">WebServ</span></div>
     <div class="flow-body">
-      <p><code>handleCgiRead()</code>: lê do <code>cgiPipeOut</code> em chunks de 64KB e escreve no <code>cgiTmpFd</code>. Acumula o total em <code>cgiTotalOutput</code>. Quando o read retorna 0 ou negativo com errno != EAGAIN (CGI fechou o pipe) → remove pipe do cgiPipeToClient e pollfds → fecha pipe → chama <code>finishCgi(clientFd)</code>.</p>
-      <p><code>WebServ::finishCgi()</code>: faz <code>waitpid</code> bloqueante do processo CGI. Verifica se crashou: <code>WIFSIGNALED(status) || (WIFEXITED &amp;&amp; WEXITSTATUS != 0)</code> — se crashou, responde 500. Senão, chama <code>CgiHandler::finishCgi(cgiTmpFd, cgiTmpPath, cgiTotalOutput)</code> que: fecha e reabre o tmp para leitura, lê os primeiros 8KB para encontrar os headers CGI (<code>Status:</code> e <code>Content-Type:</code>), calcula offset do body, retorna <code>CgiResult</code>.</p>
-      <p>Com o <code>CgiResult</code>: monta o header HTTP e chama <code>client->setFileResponse(header, tmpPath, bodySize, offset, deleteOnClose=true)</code>. O tmp é deletado quando o Client é destruído.</p>
+      <p><code>handleCgiRead()</code>: um <code>read()</code> do <code>cgiPipe</code> (até 256KB) por poll. Se leu bytes: atualiza <code>cgiLastOutput</code> e chama <code>appendCgiOutput()</code>. Se retornou <code>&lt;= 0</code> (CGI fechou o pipe, ou erro): fecha o pipe, marca <code>cgiPipeClosed</code> (e <code>cgiReadError</code> se foi erro) e chama <code>files.finish()</code>.</p>
+      <p><code>appendCgiOutput()</code>: enquanto a linha em branco que termina os headers não aparece (<code>CgiHandler::findHeaderEnd</code>, aceita <code>\r\n\r\n</code> ou <code>\n\n</code>), acumula em <code>cgiHeaderBuffer</code> (mais de 4× <code>MAX_HEADER_SIZE</code> → exceção → 500). Achando, o resto é corpo: cria <code>/tmp/webserv_cgi_*</code> e manda para a FileQueue, contando <code>cgiBodySize</code>.</p>
+      <p><code>progress()</code> (chamado depois de cada evento e a cada volta para quem espera): com o pipe fechado, tenta <code>waitpid(pid, &amp;status, WNOHANG)</code> — não bloqueia nunca. Quando o processo saiu <strong>e</strong> a FileQueue terminou de gravar → <code>finishCgi()</code>.</p>
+      <p><code>finishCgi()</code>: se <code>WIFSIGNALED(status)</code>, saída com código diferente de 0 ou erro de leitura → <strong>500</strong>. Cria um <code>HttpResponse</code> novo e chama <code>CgiHandler::applyHeaders()</code>: <code>Status:</code> vira a linha de status, <code>Content-Type</code> é copiado, <code>Location</code> sem <code>Status</code> vira 302, Content-Length e Connection são recalculados pelo servidor. Sem headers ou header malformado → <strong>502</strong>. Se houve corpo, <code>res-&gt;setFileBody(cgiTmpPath, cgiBodySize)</code>; então <code>respond()</code>. O tmp é apagado no destrutor do Client.</p>
     </div>
   </div>
 
-  <div class="why">Tanto o body da requisição quanto a saída do CGI vão para arquivos temporários em <code>/tmp</code> — nunca para memória. Isso suporta uploads e respostas grandes sem estourar RAM. O mesmo mecanismo de <code>fileResponse</code> serve arquivos estáticos, saídas de CGI e qualquer arquivo grande — reuso total de código.</div>
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">⏱</span><span class="flow-title">Timeout do CGI — 504</span><span class="flow-file">WebServ::checkTimeouts()</span></div>
+    <div class="flow-body">
+      <p>O timeout é por <strong>inatividade</strong>: se um cliente em <code>CGI_RUNNING</code> passa mais de <code>CGI_TIMEOUT</code> (30 s) sem que o CGI escreva nada (<code>now - cgiLastOutput</code>) — ou sem sair depois de fechar a saída — <code>stopCgi()</code> mata o processo (<code>kill(SIGKILL)</code> + <code>waitpid</code>) e fecha o pipe, e o cliente recebe <strong>504 Gateway Timeout</strong>. Cada byte lido do pipe zera o relógio.</p>
+    </div>
+  </div>
+
+  <div class="why">Tanto o body da requisição quanto a saída do CGI vão para arquivos temporários em <code>/tmp</code> — nunca inteiros para memória. Isso suporta uploads e respostas grandes sem estourar RAM, e o mesmo mecanismo de resposta por arquivo serve arquivos estáticos e saídas de CGI.</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
 <div class="chapter" id="s6">
   <div class="ch-head">
     <span class="ch-num">06</span>
-    <span class="ch-title">Enviando a Resposta — handleClientWrite e Client</span>
-    <span class="ch-sub">WebServ::handleClientWrite → Client::getResponseData</span>
+    <span class="ch-title">Enviando a Resposta — respond(), handleClientWrite e handleFileRead</span>
+    <span class="ch-sub">WebServ::respond → sendBuffer → send()</span>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">📮</span><span class="flow-title">respond() — enfileira a resposta</span><span class="flow-file">WebServ::respond() / respondError()</span></div>
+    <div class="flow-body">
+      <p>Pega o <code>client.response</code> pronto. Se for resposta de arquivo: abre o arquivo (<code>open(O_RDONLY)</code>) em <code>responseFd</code> e guarda o tamanho em <code>responseRemaining</code> (se não abrir → 500). Calcula <code>inputClosed = !requestPending()</code>, muda o estado para <code>SENDING</code> e enfileira o header (e o body, se estiver em memória) no <code>sendBuffer</code> com <code>queueResponse()</code>.</p>
+      <p><code>respondError(client, code)</code> é o atalho para erros: aborta a FileQueue, fecha um arquivo de resposta que já estivesse aberto, monta a página de erro (<code>setErrorResponse</code>) e chama <code>respond()</code>.</p>
+      <p>Se a resposta saiu antes de a requisição ser lida por inteiro (ex.: 413), o Client continua lendo e descartando o que chegar (<code>SENDING</code> mantém POLLIN) para que fechar a conexão não gere um reset que apague a resposta no cliente.</p>
+    </div>
   </div>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">📡</span><span class="flow-title">handleClientWrite() — o remetente</span><span class="flow-file">WebServ::handleClientWrite()</span></div>
     <div class="flow-body">
-      <p><strong>Caso especial 100-Continue:</strong> se <code>sending100Continue == true</code> e a resposta terminou, reseta o estado e volta o fd para POLLIN — agora espera o body completo.</p>
-      <p><strong>Caso normal:</strong> verifica <code>getResponseRemaining()</code>. Chama <code>client->getResponseData(sendBuf, 65536)</code> para preencher o buffer de envio. Chama <code>send(clientFd, sendBuf, dataLen, 0)</code>. Se <code>send</code> retornar positivo → <code>advanceResponseOffset(bytesSent)</code>. Se a resposta completou → <code>removeClient()</code>. Se <code>send</code> retornar negativo → <code>removeClient()</code>.</p>
+      <p>Faz <strong>um</strong> <code>send(client.fd, sendBuffer + sendOffset, restante, 0)</code>. Retorno <code>&lt;= 0</code> → <code>removeClient()</code>. Senão avança <code>sendOffset</code> e atualiza <code>lastActivity</code>. Se a resposta terminou (<code>isDone()</code>) e a entrada já estava fechada (<code>inputClosed</code>) → <code>removeClient()</code>.</p>
+      <p>O mesmo caminho envia o <code>100 Continue</code> (que fica no <code>sendBuffer</code> durante <code>READING_BODY</code>) — não há mais caso especial.</p>
     </div>
     <div class="chain">
       <span class="fn blue">handleClientWrite()</span><span class="arr">→</span>
-      <span class="fn orange">getResponseRemaining()</span><span class="arr">→</span>
-      <span class="fn orange">getResponseData(buf, 65536)</span><span class="arr">→</span>
-      <span class="fn">send()</span><span class="arr">→</span>
-      <span class="fn orange">advanceResponseOffset()</span><span class="arr">→ completo →</span>
+      <span class="fn">send(sendBuffer + sendOffset)</span><span class="arr">→ &lt;= 0 →</span>
+      <span class="fn red">removeClient()</span><span class="arr">|</span>
+      <span class="fn orange">sendOffset += n</span><span class="arr">→ isDone() &amp;&amp; inputClosed →</span>
       <span class="fn red">removeClient()</span>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🗃</span><span class="flow-title">Client — dois modos de resposta</span><span class="flow-file">srcs/server/Client.cpp</span></div>
+    <div class="flow-head"><span class="flow-icon">🗃</span><span class="flow-title">handleFileRead() — corpo de arquivo vem do disco aos poucos</span><span class="flow-file">WebServ::handleFileRead()</span></div>
     <div class="flow-body">
-      <p><strong>Modo buffer</strong> (<code>setResponse(string)</code>): toda a resposta (header + body) está em <code>responseBuffer</code>. <code>getResponseData()</code> simplesmente copia a partir de <code>responseSendOffset</code>.</p>
-      <p><strong>Modo arquivo</strong> (<code>setFileResponse(header, path, size)</code>): o header está em <code>responseBuffer</code>, o corpo está no arquivo em disco. <code>getResponseData()</code> primeiro esvazia o buffer do header, depois lê o arquivo em chunks de 64KB via <code>responseFileFd</code>. Isso evita carregar arquivos grandes na memória.</p>
+      <p>Numa resposta de arquivo (estático ou saída de CGI) só o header foi para o <code>sendBuffer</code>. Enquanto <code>needsFileRead()</code> (há <code>responseFd</code>, falta corpo e o <code>sendBuffer</code> está vazio) o <code>buildPollSet()</code> registra o <code>responseFd</code> com <code>POLLIN</code>.</p>
+      <p>Quando o poll() libera, <code>handleFileRead()</code> faz <strong>um</strong> <code>read()</code> de até 256KB (limitado por <code>responseRemaining</code>); retorno <code>&lt;= 0</code> → <code>removeClient()</code>; senão <code>queueResponse()</code> com o pedaço, subtrai de <code>responseRemaining</code> e, ao chegar a 0, fecha o arquivo. O ciclo é: ler pedaço → enviar com <code>send()</code> → ler o próximo. Um arquivo enorme nunca ocupa mais que um buffer.</p>
+      <p><code>isDone()</code> é verdadeiro quando está em <code>SENDING</code>, a resposta foi enfileirada, nada está pendente no <code>sendBuffer</code> e <code>responseRemaining == 0</code>.</p>
+    </div>
+    <div class="chain">
+      <span class="fn cyan">responseFd POLLIN</span><span class="arr">→</span>
+      <span class="fn">read(responseFd, ≤256KB)</span><span class="arr">→</span>
+      <span class="fn orange">queueResponse(chunk)</span><span class="arr">→ POLLOUT →</span>
+      <span class="fn">send()</span><span class="arr">→ repete até →</span>
+      <span class="fn green">responseRemaining == 0</span>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">⏰</span><span class="flow-title">checkTimeouts() — conexões paradas</span><span class="flow-file">WebServ::checkTimeouts()</span></div>
+    <div class="flow-body">
+      <p>Roda uma vez por segundo. Ignora clientes em <code>FLUSHING_BODY</code> e trata <code>CGI_RUNNING</code> à parte (504, capítulo 05). Para os demais, compara a inatividade (<code>now - lastActivity</code>) com o <code>client_timeout</code> do server (padrão 60 s):</p>
+      <p>• Resposta já enviada por inteiro (<code>SENDING</code> e <code>isDone()</code>): fecha depois de <code>LINGER_TIMEOUT</code> (2 s).</p>
+      <p>• Estourou o timeout em <code>SENDING</code>, ou conexão que não mandou nem um byte (<code>READING_HEADERS</code> com buffer vazio), ou que já tinha tomado 408: fecha em silêncio.</p>
+      <p>• Estourou o timeout com uma requisição <strong>parcial</strong> (headers ou body incompletos): responde <strong>408 Request Timeout</strong> e marca <code>timedOut</code>.</p>
     </div>
   </div>
 
   <table class="states">
     <thead><tr><th>Atributo</th><th>Quem seta</th><th>O que significa</th></tr></thead>
     <tbody>
-      <tr><td>requestBuffer</td><td>appendRequest()</td><td>Acumula os headers da requisição (body vai para arquivo)</td></tr>
-      <tr><td>reqTmpFd / reqTmpPath</td><td>isRequestComplete()</td><td>Arquivo temporário onde o body da requisição é escrito</td></tr>
-      <tr><td>reqBodyWritten</td><td>appendRequest()</td><td>Total de bytes do body escritos no arquivo tmp</td></tr>
-      <tr><td>headersParsed</td><td>isRequestComplete()</td><td>Headers foram completamente recebidos e parseados</td></tr>
-      <tr><td>requestComplete</td><td>isRequestComplete()</td><td>Requisição inteira chegou (headers + body)</td></tr>
-      <tr><td>responseBuffer</td><td>setResponse() / setFileResponse()</td><td>Header HTTP em memória (e body se não file-based)</td></tr>
-      <tr><td>responseSendOffset</td><td>advanceResponseOffset()</td><td>Quantos bytes já foram enviados</td></tr>
-      <tr><td>fileBasedResponse</td><td>setFileResponse()</td><td>Corpo está em arquivo, não em memória</td></tr>
-      <tr><td>responseFileFd</td><td>setFileResponse()</td><td>fd aberto do arquivo a servir (estático ou CGI tmp)</td></tr>
-      <tr><td>cgiRunning</td><td>handleClientRead()</td><td>Tem um processo CGI ativo para este cliente</td></tr>
-      <tr><td>cgiPid / cgiPipeOut / cgiTmpFd</td><td>handleClientRead()</td><td>Estado completo do CGI (sem pipeIn — body via arquivo)</td></tr>
-      <tr><td>cgiTmpPath / cgiTotalOutput</td><td>handleClientRead() / handleCgiRead()</td><td>Caminho e tamanho do arquivo temporário de saída do CGI</td></tr>
-      <tr><td>cgiStartTime</td><td>handleClientRead()</td><td>Timestamp de início do CGI (timeout em 30s)</td></tr>
-      <tr><td>sending100Continue</td><td>handleClientRead()</td><td>Está enviando o 100-Continue agora</td></tr>
+      <tr><td>state</td><td>acceptNewConnection / onHeadersComplete / bodyComplete / startCgi / respond</td><td>Etapa da conexão: READING_HEADERS, READING_BODY, FLUSHING_BODY, CGI_RUNNING, SENDING</td></tr>
+      <tr><td>headerBuffer</td><td>handleClientRead()</td><td>Acumula os headers da requisição (o body nunca entra aqui)</td></tr>
+      <tr><td>request / response / server</td><td>onHeadersComplete()</td><td>HttpRequest, HttpResponse e ServerConfig escolhido para esta conexão</td></tr>
+      <tr><td>bodyAction</td><td>onHeadersComplete()</td><td>Valor devolvido por <code>begin()</code>: para onde o body vai</td></tr>
+      <tr><td>contentLength / chunked / bodyReceived</td><td>onHeadersComplete() / decodeBody()</td><td>Framing do body e quantos bytes já foram decodificados</td></tr>
+      <tr><td>bodyHead</td><td>consumeBody()</td><td>Início do body em memória (até 4096 bytes), usado no login de sessão</td></tr>
+      <tr><td>files (FileQueue)</td><td>onHeadersComplete() / appendCgiOutput() / UploadSink</td><td>Dados esperando para ir a arquivos (body de CGI, upload, saída do CGI)</td></tr>
+      <tr><td>reqTmpPath</td><td>onHeadersComplete()</td><td>Arquivo tmp com o body que vira o stdin do CGI</td></tr>
+      <tr><td>cgiPid / cgiPipe</td><td>startCgi() / handleCgiRead()</td><td>Processo CGI e a ponta de leitura do pipe (-1 quando fechado)</td></tr>
+      <tr><td>cgiPipeClosed / cgiExited / cgiStatus</td><td>handleCgiRead() / progress()</td><td>O CGI fechou a saída; o processo terminou (waitpid) e com qual status</td></tr>
+      <tr><td>cgiHeaderBuffer / cgiHeadersDone</td><td>appendCgiOutput()</td><td>Headers do CGI acumulados até a linha em branco</td></tr>
+      <tr><td>cgiTmpPath / cgiBodySize</td><td>appendCgiOutput()</td><td>Arquivo tmp com o corpo do CGI e seu tamanho</td></tr>
+      <tr><td>cgiLastOutput</td><td>startCgi() / handleCgiRead()</td><td>Última atividade do CGI (timeout de 30 s sem saída)</td></tr>
+      <tr><td>sendBuffer / sendOffset</td><td>queueResponse() / handleClientWrite()</td><td>Bytes a enviar (header, 100-Continue, pedaços do corpo) e quantos já saíram</td></tr>
+      <tr><td>responseFd / responseRemaining</td><td>respond() / handleFileRead()</td><td>Arquivo da resposta aberto e quantos bytes dele faltam enviar</td></tr>
+      <tr><td>inputClosed / timedOut / lastActivity</td><td>handleClientRead() / checkTimeouts()</td><td>Entrada encerrada, 408 já dado, hora da última atividade</td></tr>
     </tbody>
   </table>
 
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🧹</span><span class="flow-title">removeClient() — limpeza total</span><span class="flow-file">WebServ::removeClient()</span></div>
     <div class="flow-body">
-      <p>Se o cliente tinha CGI ativo (<code>cgiPipeOut >= 0</code>): remove do <code>cgiPipeToClient</code> e chama <code>removePollFd(cgiPipeOut)</code>. Se <code>cgiPid > 0</code>: manda SIGKILL e waitpid para não deixar zumbi.</p>
-      <p>Chama <code>delete client</code> — o destrutor do Client: fecha <code>responseFileFd</code>, deleta arquivo da resposta se <code>deleteFileOnClose</code>, fecha <code>cgiPipeOut</code> e <code>cgiTmpFd</code>, deleta <code>cgiTmpPath</code> se existir, fecha <code>reqTmpFd</code> e deleta <code>reqTmpPath</code>.</p>
-      <p>Remove de <code>clients</code>, chama <code>removePollFd(clientFd)</code> (marca fd = -1 no vetor), fecha o fd do socket.</p>
+      <p>Chama <code>stopCgi()</code>: se <code>cgiPid &gt; 0</code> manda SIGKILL e <code>waitpid</code> (sem zumbi) e fecha o <code>cgiPipe</code> se ainda aberto.</p>
+      <p>Chama <code>delete client</code> — o destrutor do Client: <code>files.abort()</code> (fecha os fds e apaga uploads parciais), fecha <code>responseFd</code> e <code>cgiPipe</code>, apaga <code>reqTmpPath</code> e <code>cgiTmpPath</code>, libera o <code>HttpRequest</code> e o <code>HttpResponse</code>.</p>
+      <p>Remove de <code>clients</code> e fecha o fd do socket. Não há nada a limpar no poll: o conjunto é remontado a cada volta.</p>
     </div>
     <div class="chain">
       <span class="fn red">removeClient()</span><span class="arr">→</span>
-      <span class="fn">remove cgiPipeOut do cgiPipeToClient</span><span class="arr">→</span>
-      <span class="fn yellow">kill() + waitpid()</span><span class="arr">→</span>
-      <span class="fn orange">delete Client (fecha tudo)</span><span class="arr">→</span>
-      <span class="fn">removePollFd(fd=-1) + close(fd)</span>
+      <span class="fn yellow">stopCgi(): kill() + waitpid()</span><span class="arr">→</span>
+      <span class="fn orange">delete Client (fecha e apaga tudo)</span><span class="arr">→</span>
+      <span class="fn">clients.erase() + close(fd)</span>
     </div>
   </div>
 </div>
@@ -670,41 +843,47 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">📋</span><span class="flow-title">Hierarquia de configuração</span></div>
     <div class="flow-body">
-      <p>Servidor global → define porta, server_name, root padrão, index padrão, client_max_body_size global, error_pages.</p>
-      <p>Cada location → pode sobrescrever root, index, client_max_body_size. Define seus próprios allow_methods, cgi_ext/cgi_path, autoindex, upload_store, redirect.</p>
-      <p>Em <code>generateResponse()</code>: <code>root = location.root se não vazio, senão server.root</code>. <code>maxBody = location.maxBody se > 0, senão server.maxBody</code>.</p>
+      <p>Server → <code>listen</code> (porta ou host:porta, pode repetir), <code>server_name</code>, <code>root</code>, <code>index</code>, <code>client_max_body_size</code>, <code>client_timeout</code> e <code>error_page</code> (um ou mais códigos + caminho).</p>
+      <p>Cada location → pode sobrescrever <code>root</code>, <code>index</code> e <code>client_max_body_size</code>. Define seus próprios <code>allow_methods</code>, <code>cgi_ext</code>+<code>cgi_path</code> (ou várias linhas <code>cgi .ext /interpretador</code>), <code>cgi_methods</code> (restringe quais métodos executam CGI), <code>autoindex</code>, <code>upload_store</code> e <code>return</code> (redirect 301/302/303/307/308).</p>
+      <p>Em <code>begin()</code>: o root é o da location se não vazio, senão o do server; o limite do body é o <code>client_max_body_size</code> da location se &gt; 0, senão o do server.</p>
     </div>
   </div>
 
   <div class="diagram">
     <div class="diagram-title">webserv.conf real → comportamento gerado</div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box cyan">listen 8080</div><div class="dia-arrow">→</div><div class="dia-box">socket na porta 8080</div>
+      <div class="dia-box cyan">listen 8080</div><div class="dia-arrow">→</div><div class="dia-box">socket em 0.0.0.0:8080 (sem host, usa todas as interfaces)</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box cyan">location / → allow_methods GET + cgi_ext .bla → cgi_path ./cgi_tester</div>
+      <div class="dia-box cyan">error_page 404 /404.html</div><div class="dia-arrow">→</div><div class="dia-box">www/404.html é lido na memória durante o load()</div>
     </div>
     <div class="dia-row dia-wrap">
       <div class="dia-box green">GET /index.html</div><div class="dia-arrow">→</div><div class="dia-box">casa location / → handleGet → www/index.html</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box green">GET /directory/youpi.bla</div><div class="dia-arrow">→</div><div class="dia-box purple">casa location /directory/ → .bla == cgi_ext → execve(./cgi_tester)</div>
+      <div class="dia-box green">POST /directory/youpi.bla</div><div class="dia-arrow">→</div><div class="dia-box purple">location /directory/ → .bla é cgi_ext e POST está em cgi_methods → execve(./cgi_tester)</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box green">GET /google</div><div class="dia-arrow">→</div><div class="dia-box yellow">location /google → redirect 302 → https://www.google.com</div>
+      <div class="dia-box green">GET /google</div><div class="dia-arrow">→</div><div class="dia-box yellow">location /google → return 302 → https://www.google.com</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box green">POST /cgi-bin/hello.py</div><div class="dia-arrow">→</div><div class="dia-box purple">location /cgi-bin/ → .py == cgi_ext → execve(/usr/bin/python3)</div>
+      <div class="dia-box green">GET /cgi-bin/hello.py</div><div class="dia-arrow">→</div><div class="dia-box purple">location /cgi-bin/ → .py == cgi_ext → execve(/usr/bin/python3)</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box green">POST /post_body (body > 100 bytes)</div><div class="dia-arrow">→</div><div class="dia-box red">location /post_body → maxBody=100 → 413</div>
+      <div class="dia-box green">GET /cgi-bin/hello.sh</div><div class="dia-arrow">→</div><div class="dia-box purple">linha "cgi .sh /bin/sh" → execve(/bin/sh)</div>
     </div>
     <div class="dia-row dia-wrap">
-      <div class="dia-box green">DELETE /uploads/arquivo.txt</div><div class="dia-arrow">→</div><div class="dia-box orange">location /uploads/ → allow DELETE → unlink(www/uploads/arquivo.txt)</div>
+      <div class="dia-box green">POST /post_body (Content-Length &gt; 100)</div><div class="dia-arrow">→</div><div class="dia-box red">location /post_body → maxBody=100 → 413 (decidido em begin(), antes do body)</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box green">POST /uploads/ (multipart)</div><div class="dia-arrow">→</div><div class="dia-box orange">location /uploads/ → upload_store www/uploads → BODY_UPLOAD → 201</div>
+    </div>
+    <div class="dia-row dia-wrap">
+      <div class="dia-box green">DELETE /uploads/arquivo.txt</div><div class="dia-arrow">→</div><div class="dia-box orange">location /uploads/ → allow DELETE → std::remove(www/uploads/arquivo.txt)</div>
     </div>
   </div>
 
-  <div class="note"><strong>Seleção do servidor:</strong> <code>getServerForRequest()</code> recebe o <code>serverFd</code> — o socket de listen por onde aquela conexão entrou — e traduz para a porta real via <code>serverSockets</code>. Filtra os <code>ServerConfig</code> para apenas os que escutam naquela porta; só dentro desse subconjunto compara o header <code>Host</code> (sem a parte <code>:porta</code>) contra <code>server_name</code>. Se nenhum nome bater, usa o primeiro <code>ServerConfig</code> daquela porta. Como os dois servidores no conf têm <code>server_name localhost</code>, é a porta que decide qual config usar — o <code>Host</code> só desempata quando há mais de um server na mesma porta.</div>
+  <div class="note"><strong>Seleção do servidor:</strong> <code>getServerForRequest()</code> recebe o <code>serverFd</code> — o socket de listen por onde a conexão entrou — e acha o <code>ListenAddress</code> dele (host e porta). Considera só os <code>ServerConfig</code> que escutam naquele mesmo endereço; dentro desse subconjunto compara o header <code>Host</code> (minúsculo, sem <code>:porta</code>) com <code>server_name</code>. Se nenhum nome bater, usa o primeiro server declarado para aquele endereço. Os dois servers do conf têm <code>server_name localhost</code> mas portas diferentes (8080 e 8081): a porta decide; o <code>Host</code> só desempata quando há mais de um server no mesmo host:porta.</div>
 </div>
 
 <!-- ══════════════════════════════════════════════════════ -->
@@ -717,21 +896,28 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   <div class="flow">
     <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">poll() em vez de select() ou epoll()</span></div>
     <div class="flow-body">
-      <p>poll() foi escolhido por ser portável (Linux e macOS), mais simples que epoll (sem epoll_create/ctl/wait), e sem a limitação de 1024 fds do select FD_SET. O subject permite qualquer um — poll() é o meio-termo ideal para um projeto acadêmico.</p>
+      <p>poll() é mais simples que epoll (sem epoll_create/ctl/wait) e não tem a limitação de 1024 fds do select FD_SET. O subject permite qualquer um — poll() é o meio-termo ideal para um projeto acadêmico, e como o conjunto é remontado a cada volta, a API stateless do poll() encaixa bem.</p>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Arquivo temporário para saída do CGI</span></div>
+    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Reconstruir o conjunto do poll a cada volta</span></div>
     <div class="flow-body">
-      <p>A saída do CGI pode ser grande. Guardar em memória (string) poderia estourar. O arquivo tmp em /tmp é criado com nome único (PID + time + contador) para evitar colisões entre múltiplos CGIs simultâneos. É deletado automaticamente no destrutor do Client. O mesmo mecanismo de fileResponse serve o tmp e arquivos estáticos — reuso.</p>
+      <p>O conjunto de fds e eventos é derivado do estado de cada Client (<code>buildPollSet()</code>), em vez de ser mantido com add/remove espalhados pelos handlers. Assim não existe vetor desatualizado nem índice inválido depois de <code>removeClient()</code>, e ligar/desligar POLLIN/POLLOUT (inclusive para o backpressure da FileQueue) é só uma condição na hora de montar. O custo é refazer o vetor a cada volta — barato perto do I/O.</p>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">break após cada handler no loop</span></div>
+    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Toda leitura e escrita passa pelo poll(), sem errno</span></div>
     <div class="flow-body">
-      <p>Handlers modificam o vetor pollfds (add/remove). Continuar iterando sobre um vetor modificado seria undefined behavior. O break reinicia o for na próxima iteração do while com um vetor consistente. Custo: só processa um fd pronto por iteração — mas o poll com timeout 1000ms garante que voltamos rapidamente e processamos os outros.</p>
+      <p>Regra do projeto: nenhum recv/send/read/write (inclusive em arquivos regulares e pipes de CGI) sem o fd ter sido liberado pelo poll(), e no máximo um por fd a cada volta. Como não se consulta errno, o valor de retorno decide: <code>&lt;= 0</code> encerra a conexão (ou, em arquivo/pipe, finaliza aquela etapa). É por isso que gravar uploads e ler arquivos de resposta têm slots próprios (<code>SLOT_FILE_WRITE</code>, <code>SLOT_FILE_READ</code>).</p>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Body em arquivo tmp, saída do CGI em arquivo tmp</span></div>
+    <div class="flow-body">
+      <p>Body e saída do CGI podem ser grandes; guardar em <code>std::string</code> poderia estourar a memória. Os arquivos em /tmp têm nome único (hora + contador) e são criados com <code>O_EXCL</code>. São apagados no destrutor do Client. O body do CGI vira o <code>stdin</code> do filho por arquivo — sem pipe de entrada, sem risco de bloquear escrevendo num pipe cheio.</p>
     </div>
   </div>
 
@@ -743,16 +929,23 @@ hr.section-div{border:none;border-top:1px solid var(--border);margin:2rem 0}
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Sessions em memória (map no WebServ)</span></div>
+    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Sessions em memória (SessionMap no WebServ)</span></div>
     <div class="flow-body">
-      <p>Para o bônus de cookies/sessão, um map em memória (<code>sessions</code> em WebServ) é a solução mais simples. A referência é passada para <code>generateResponse()</code>. Desvantagem: as sessões somem se o servidor reinicia. Mas para demonstrar o bônus é suficiente — e é exatamente o que o subject pede ("forneça exemplos simples").</p>
+      <p>Para o bônus de cookies/sessão, um map em memória (<code>sessions</code> em WebServ) é a solução mais simples. A referência é passada para <code>begin()</code> e <code>finish()</code>. Desvantagem: as sessões somem se o servidor reinicia (e as com mais de 1 hora são descartadas a cada login). Para demonstrar o bônus é suficiente — e é exatamente o que o subject pede ("forneça exemplos simples").</p>
     </div>
   </div>
 
   <div class="flow">
-    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Por que HttpResponse seta needsCgi e não executa o CGI</span></div>
+    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Por que begin() devolve um BodyAction e não executa nada</span></div>
     <div class="flow-body">
-      <p>HttpResponse não tem acesso ao pollfds, ao map de clients, nem ao cgiPipeToClient. Misturar lógica de rede com geração de resposta HTTP quebraria a separação de responsabilidades. O WebServ lê o flag needsCgi e toma a ação correta — quem sabe de rede é o WebServ, quem sabe de HTTP é o HttpResponse.</p>
+      <p>HttpResponse não tem acesso ao Client, à FileQueue de outros clientes, ao map de clients nem ao poll. Misturar lógica de rede com geração de resposta HTTP quebraria a separação de responsabilidades. O <code>BodyAction</code> é o contrato: HttpResponse diz o que fazer com o body; WebServ, que sabe de rede, executa. Quem sabe de rede é o WebServ, quem sabe de HTTP é o HttpResponse.</p>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="flow-head"><span class="flow-icon">🤔</span><span class="flow-title">Parser de config estrito</span></div>
+    <div class="flow-body">
+      <p>Uma diretiva errada ignorada em silêncio vira comportamento inesperado (ex.: um <code>allow_methos</code> com typo seria simplesmente descartado e a location ficaria sem métodos permitidos). Falhar no boot, com <code>Config error at line N</code>, é mais seguro e mais fácil de depurar. As error_pages são lidas no boot pelo mesmo motivo: se o arquivo não existe, o servidor nem sobe — e servir um erro nunca depende do disco.</p>
     </div>
   </div>
 

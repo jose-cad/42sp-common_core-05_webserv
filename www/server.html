@@ -103,12 +103,14 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
   <div class="header-inner">
     <div class="header-tag">Módulo 03 · Webserv</div>
     <h1>Módulo <span>Server</span></h1>
-    <p class="header-desc">Guia profundo — WebServ, Client e SocketUtils. O loop poll(), gestão de conexões, CGI assíncrono, envio de arquivos em chunks e toda a lógica de rede.</p>
+    <p class="header-desc">Guia profundo — WebServ, Client, FileQueue e SocketUtils. Um único poll() reconstruído a cada volta, máquina de estados por conexão, CGI sem bloqueio, arquivos em disco também via poll() e timeouts.</p>
     <div class="header-files">
       <span class="hf">WebServ.hpp</span>
       <span class="hf">WebServ.cpp</span>
       <span class="hf">Client.hpp</span>
       <span class="hf">Client.cpp</span>
+      <span class="hf">FileQueue.hpp</span>
+      <span class="hf">FileQueue.cpp</span>
       <span class="hf">SocketUtils.hpp</span>
       <span class="hf">SocketUtils.cpp</span>
     </div>
@@ -118,15 +120,16 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <nav class="nav">
   <a href="#s0">Visão Geral</a>
   <a href="#s1">SocketUtils</a>
-  <a href="#s2">Client — construtor & destrutor</a>
-  <a href="#s3">Client — request buffer</a>
-  <a href="#s4">Client — response & dois modos</a>
-  <a href="#s5">Client — isRequestComplete</a>
-  <a href="#s6">WebServ — setup & run()</a>
-  <a href="#s7">WebServ — accept & handleClientRead</a>
-  <a href="#s8">WebServ — CGI assíncrono</a>
-  <a href="#s9">WebServ — handleClientWrite & removeClient</a>
-  <a href="#s10">Mapa completo de atributos</a>
+  <a href="#s2">Client — estados & ciclo de vida</a>
+  <a href="#s3">Client — corpo (Content-Length e chunked)</a>
+  <a href="#s4">Client — fila de envio</a>
+  <a href="#s5">FileQueue</a>
+  <a href="#s6">WebServ — run() & buildPollSet()</a>
+  <a href="#s7">WebServ — handleEvent & leitura</a>
+  <a href="#s8">WebServ — progress & CGI</a>
+  <a href="#s9">WebServ — resposta & removeClient</a>
+  <a href="#s10">Timeouts</a>
+  <a href="#s11">Mapa de atributos & fluxo</a>
 </nav>
 
 <div class="page">
@@ -134,11 +137,12 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <!-- ══════════════════════════════ -->
 <div class="section" id="s0">
   <div class="overview">
-    <h2>// O que este módulo faz e quem são suas 3 classes</h2>
-    <p><strong style="color:#90e0a8">SocketUtils</strong> — helper estático puro. Duas funções: cria um socket TCP de escuta (<code>createListeningSocket</code>) e seta um fd como não-bloqueante (<code>setNonBlocking</code>). Não guarda estado, não pode ser instanciada — todos os construtores são privados.</p>
-    <p><strong style="color:#90e0a8">Client</strong> — representa uma conexão TCP aberta com um cliente. Acumula o texto cru da requisição num buffer, gerencia os dois modos de resposta (buffer em memória ou arquivo em disco), e carrega todo o estado do CGI associado a essa conexão.</p>
-    <p><strong style="color:#90e0a8">WebServ</strong> — o motor do servidor. Dono único do array <code>pollfds</code> e do loop <code>poll()</code>. Aceita conexões, despacha leitura e escrita de clientes, orquestra o CGI assíncrono (fork → body em arquivo → read stdout → finishCgi) e limpa recursos via <code>removeClient()</code>.</p>
-    <p>Hierarquia de dependência: <strong>SocketUtils</strong> não depende de ninguém. <strong>Client</strong> não depende de ninguém. <strong>WebServ</strong> depende de todos — Config, Client, SocketUtils, HttpRequest, HttpResponse, CgiHandler.</p>
+    <h2>// O que este módulo faz e quem são suas 4 classes</h2>
+    <p><strong style="color:#90e0a8">SocketUtils</strong> — helper estático puro. Três funções: cria um socket TCP de escuta (<code>createListeningSocket</code>), seta um fd como não-bloqueante (<code>setNonBlocking</code>) e lê o relógio (<code>getCurrentTime</code>). Não guarda estado, não pode ser instanciada — todos os construtores são privados.</p>
+    <p><strong style="color:#90e0a8">FileQueue</strong> — fila de escritas em arquivos regulares (body de requisição para o CGI, uploads, saída do CGI). Guarda os dados em memória e só escreve quando o <code>poll()</code> diz que o arquivo está pronto para <code>POLLOUT</code>, com limite de 1 MB de buffer.</p>
+    <p><strong style="color:#90e0a8">Client</strong> — uma conexão TCP aberta. Carrega a máquina de estados (<code>READING_HEADERS → READING_BODY → FLUSHING_BODY → CGI_RUNNING → SENDING</code>), decodifica o body (Content-Length ou chunked), guarda o buffer de envio e todo o estado do CGI associado. Não faz I/O de rede: quem lê e escreve é o WebServ.</p>
+    <p><strong style="color:#90e0a8">WebServ</strong> — o motor. Tem <strong>um único</strong> <code>poll()</code>, cujo conjunto de fds é reconstruído a cada volta a partir do estado de cada Client. Aceita conexões, despacha no máximo uma leitura ou uma escrita por fd por volta, orquestra o CGI (fork → body em arquivo → pipe de saída → <code>waitpid(WNOHANG)</code> → resposta) e confere os timeouts.</p>
+    <p>Hierarquia de dependência: <strong>SocketUtils</strong> e <strong>FileQueue</strong> não dependem de ninguém. <strong>Client</strong> usa SocketUtils (relógio), FileQueue e HttpResponse. <strong>WebServ</strong> depende de todos — Config, Client, SocketUtils, HttpRequest, HttpResponse, CgiHandler.</p>
   </div>
 </div>
 
@@ -152,53 +156,53 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">static int</span> SocketUtils::<span class="name">createListeningSocket</span>(<span class="type">int</span> <span class="param">port</span>)
+      <span class="kw">static int</span> SocketUtils::<span class="name">createListeningSocket</span>(<span class="type">uint32_t</span> <span class="param">addr</span>, <span class="type">int</span> <span class="param">port</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Sequência de syscalls e por que cada uma existe</div>
         <div class="func-text">
-          <strong>1. <code>socket(AF_INET, SOCK_STREAM, 0)</code></strong> — cria um socket TCP IPv4. <code>AF_INET</code> = IPv4, <code>SOCK_STREAM</code> = TCP (orientado a conexão, confiável, com garantia de ordem). Retorna um fd como qualquer outro arquivo.<br><br>
-          <strong>2. <code>setsockopt(SO_REUSEADDR)</code></strong> — permite reutilizar a porta imediatamente após o servidor reiniciar. Sem isso, o kernel mantém a porta em estado TIME_WAIT por 2 minutos após fechar — o <code>bind()</code> falharia. É obrigatório em qualquer servidor que pode ser reiniciado.<br><br>
-          <strong>3. <code>setsockopt(SO_RCVBUF / SO_SNDBUF, 1MB)</code></strong> — aumenta o buffer de kernel para recv e send para 1MB. O padrão é ~128KB. Para transferências grandes (uploads, arquivos) isso reduz o número de syscalls necessárias. São avisos (warning) se falharem — não interrompem o setup.<br><br>
-          <strong>4. <code>bind()</code></strong> — associa o socket à porta configurada em todas as interfaces (<code>INADDR_ANY</code>). O endereço precisa ser preenchido numa <code>struct sockaddr_in</code> zerada com <code>memset</code>. <code>htons(port)</code> converte a porta para network byte order (big-endian).<br><br>
-          <strong>5. <code>listen(SOMAXCONN)</code></strong> — ativa o socket para aceitar conexões. <code>SOMAXCONN</code> é a constante do sistema para o backlog máximo (fila de conexões pendentes aguardando <code>accept()</code>) — tipicamente 128.<br><br>
-          <strong>6. <code>setNonBlocking(fd)</code></strong> — seta O_NONBLOCK. Feito por último para que as operações de setup (bind, listen) sejam síncronas e retornem erros claros.
+          <strong>1. <code>socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)</code></strong> — cria um socket TCP IPv4. <code>SOCK_CLOEXEC</code> marca o fd para fechar automaticamente num <code>execve()</code>: o processo CGI não herda o socket de escuta por acidente.<br><br>
+          <strong>2. <code>setsockopt(SO_REUSEADDR)</code></strong> — permite reutilizar a porta logo após reiniciar o servidor. Sem isso o kernel mantém a porta em TIME_WAIT e o <code>bind()</code> falha. Se falhar, o fd é fechado e lança <code>std::runtime_error</code>.<br><br>
+          <strong>3. <code>setsockopt(SO_RCVBUF / SO_SNDBUF, 1MB)</code></strong> — aumenta os buffers de kernel para 1 MB. São apenas avisos (<code>Warning</code> em <code>std::cerr</code>) se falharem — não interrompem o setup.<br><br>
+          <strong>4. <code>bind()</code></strong> — associa o socket ao endereço recebido em <code>addr</code> (já em network byte order, vem do <code>ListenAddress</code> da configuração) e à porta. A <code>struct sockaddr_in</code> é zerada com <code>memset</code>; <code>htons(port)</code> converte a porta para big-endian.<br><br>
+          <strong>5. <code>listen(SOMAXCONN)</code></strong> — ativa o socket. <code>SOMAXCONN</code> é o backlog máximo do sistema (fila de conexões aguardando <code>accept()</code>).<br><br>
+          <strong>6. <code>setNonBlocking(fd)</code></strong> — por último, para que bind/listen sejam síncronos e retornem erros claros.
         </div>
       </div>
 
       <div class="code-block">
         <div class="code-file">SocketUtils.cpp — createListeningSocket()</div>
-        <pre><span class="type">int</span> <span class="var">listenFd</span> = <span class="fn">socket</span>(AF_INET, SOCK_STREAM, <span class="num">0</span>);
-<span class="kw">if</span> (<span class="var">listenFd</span> < <span class="num">0</span>) <span class="kw">throw</span> ...;
-
+        <pre><span class="type">int</span> <span class="var">listenFd</span> = <span class="fn">socket</span>(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, <span class="num">0</span>);
+<span class="kw">if</span> (<span class="var">listenFd</span> &lt; <span class="num">0</span>)
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Failed to create socket"</span>);
 <span class="type">int</span> <span class="var">opt</span> = <span class="num">1</span>;
-<span class="fn">setsockopt</span>(<span class="var">listenFd</span>, SOL_SOCKET, SO_REUSEADDR, &amp;<span class="var">opt</span>, <span class="kw">sizeof</span>(<span class="var">opt</span>));
-
-<span class="type">int</span> <span class="var">bufferSize</span> = <span class="num">1024</span> * <span class="num">1024</span>;
-<span class="fn">setsockopt</span>(<span class="var">listenFd</span>, SOL_SOCKET, SO_RCVBUF, &amp;<span class="var">bufferSize</span>, <span class="kw">sizeof</span>(<span class="var">bufferSize</span>));
-<span class="fn">setsockopt</span>(<span class="var">listenFd</span>, SOL_SOCKET, SO_SNDBUF, &amp;<span class="var">bufferSize</span>, <span class="kw">sizeof</span>(<span class="var">bufferSize</span>));
-
+<span class="kw">if</span> (<span class="fn">setsockopt</span>(<span class="var">listenFd</span>, SOL_SOCKET, SO_REUSEADDR, &amp;<span class="var">opt</span>, <span class="kw">sizeof</span>(<span class="var">opt</span>)) &lt; <span class="num">0</span>) {
+    <span class="fn">close</span>(<span class="var">listenFd</span>);
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Failed to setsockopt SO_REUSEADDR"</span>);
+}
+...
 <span class="type">struct sockaddr_in</span> <span class="var">serverAddr</span>;
 <span class="type">std::memset</span>(&amp;<span class="var">serverAddr</span>, <span class="num">0</span>, <span class="kw">sizeof</span>(<span class="var">serverAddr</span>));
-<span class="var">serverAddr</span>.sin_family      = AF_INET;
-<span class="var">serverAddr</span>.sin_addr.s_addr = INADDR_ANY;   <span class="cmt">// todas as interfaces de rede</span>
-<span class="var">serverAddr</span>.sin_port        = <span class="fn">htons</span>(<span class="var">port</span>); <span class="cmt">// host → network byte order</span>
-
-<span class="fn">bind</span>(<span class="var">listenFd</span>, <span class="kw">reinterpret_cast</span>&lt;<span class="type">struct sockaddr*</span>&gt;(&amp;<span class="var">serverAddr</span>), <span class="kw">sizeof</span>(<span class="var">serverAddr</span>));
-<span class="fn">listen</span>(<span class="var">listenFd</span>, SOMAXCONN);
+<span class="var">serverAddr</span>.sin_family = AF_INET;
+<span class="var">serverAddr</span>.sin_addr.s_addr = <span class="var">addr</span>;
+<span class="var">serverAddr</span>.sin_port = <span class="fn">htons</span>(<span class="var">port</span>);
+<span class="kw">if</span> (<span class="fn">bind</span>(<span class="var">listenFd</span>, <span class="kw">reinterpret_cast</span>&lt;<span class="type">struct sockaddr*</span>&gt;(&amp;<span class="var">serverAddr</span>), <span class="kw">sizeof</span>(<span class="var">serverAddr</span>)) &lt; <span class="num">0</span>) {
+    <span class="fn">close</span>(<span class="var">listenFd</span>);
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Failed to bind socket"</span>);
+}
+<span class="kw">if</span> (<span class="fn">listen</span>(<span class="var">listenFd</span>, SOMAXCONN) &lt; <span class="num">0</span>) { ... }
 <span class="fn">setNonBlocking</span>(<span class="var">listenFd</span>);
 <span class="kw">return</span> (<span class="var">listenFd</span>);</pre>
       </div>
 
       <div class="box box-syntax">
-        <code>reinterpret_cast&lt;struct sockaddr*&gt;(&amp;serverAddr)</code> — <code>bind()</code> aceita <code>struct sockaddr*</code> genérico, mas preenchemos um <code>struct sockaddr_in</code> (específico para IPv4). O cast diz ao compilador: "trate este ponteiro como se fosse do outro tipo". É a abordagem padrão POSIX para polimorfismo de estruturas em C. Em C seria um cast implícito; em C++ o <code>reinterpret_cast</code> é explícito e deixa claro que é um cast perigoso (o programador sabe o que está fazendo).
+        <code>reinterpret_cast&lt;struct sockaddr*&gt;(&amp;serverAddr)</code> — <code>bind()</code> aceita <code>struct sockaddr*</code> genérico, mas preenchemos um <code>struct sockaddr_in</code> (específico para IPv4). O cast diz ao compilador: "trate este ponteiro como se fosse do outro tipo". É a abordagem padrão POSIX para polimorfismo de estruturas em C; em C++ o <code>reinterpret_cast</code> deixa explícito que é um cast perigoso.
       </div>
 
       <div class="box box-syntax">
-        <code>htons(port)</code> — "host to network short". Converte um <code>short</code> (16 bits) do byte order do host (little-endian em x86) para network byte order (big-endian, definido pelo RFC). Necessário porque redes TCP/IP usam big-endian. O inverso é <code>ntohs()</code>. Para 32 bits (endereço IP): <code>htonl()</code> / <code>ntohl()</code>.
+        <code>htons(port)</code> — "host to network short". Converte 16 bits do byte order do host (little-endian em x86) para network byte order (big-endian). O inverso é <code>ntohs()</code>; para 32 bits: <code>htonl()</code> / <code>ntohl()</code> (o <code>acceptNewConnection()</code> usa <code>ntohl</code> para montar o IP do cliente em texto).
       </div>
-
     </div>
   </div>
 
@@ -208,20 +212,31 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Como funciona — F_GETFL + F_SETFL</div>
-        <div class="func-text">Usa duas chamadas <code>fcntl()</code>. Primeiro <code>F_GETFL</code> obtém as flags atuais do fd (pode haver outras flags já setadas — não queremos apagá-las). Depois <code>F_SETFL</code> com <code>flags | O_NONBLOCK</code> acrescenta o bit de non-blocking sem afetar as flags existentes. O operador <code>|</code> (OR bit a bit) seta o bit específico sem tocar nos outros.</div>
+        <div class="func-label">Como funciona — só F_SETFL</div>
+        <div class="func-text">Uma única chamada: <code>fcntl(fd, F_SETFL, O_NONBLOCK)</code>. Não lemos as flags antes: o subject só permite <code>fcntl</code> com <code>F_SETFL</code>, <code>O_NONBLOCK</code> e <code>FD_CLOEXEC</code> (ler as flags com <code>F_GETFL</code> não está na lista), e como os sockets são recém-criados não há outras flags de status a preservar. A flag <code>CLOEXEC</code> não é flag de status — ela já foi colocada na criação (<code>SOCK_CLOEXEC</code> / <code>O_CLOEXEC</code>).</div>
       </div>
       <div class="code-block">
         <div class="code-file">SocketUtils.cpp — setNonBlocking()</div>
-        <pre><span class="type">int</span> <span class="var">flags</span> = <span class="fn">fcntl</span>(<span class="var">fd</span>, F_GETFL, <span class="num">0</span>);     <span class="cmt">// obtém flags atuais</span>
-<span class="kw">if</span> (<span class="var">flags</span> == -<span class="num">1</span>) <span class="kw">throw</span> ...;
-<span class="kw">if</span> (<span class="fn">fcntl</span>(<span class="var">fd</span>, F_SETFL, <span class="var">flags</span> | O_NONBLOCK) == -<span class="num">1</span>) <span class="kw">throw</span> ...; <span class="cmt">// seta bit NONBLOCK</span></pre>
+        <pre><span class="kw">if</span> (<span class="fn">fcntl</span>(<span class="var">fd</span>, F_SETFL, O_NONBLOCK) == -<span class="num">1</span>)
+    <span class="kw">throw</span> <span class="type">std::runtime_error</span>(<span class="str">"Failed to set non-blocking flag"</span>);</pre>
       </div>
       <div class="box box-why">
-        Com <code>O_NONBLOCK</code>, operações como <code>recv()</code> e <code>send()</code> retornam imediatamente com <code>EAGAIN/EWOULDBLOCK</code> quando não há dados disponíveis, em vez de bloquear o processo. Isso é essencial para que um único processo possa gerenciar centenas de conexões simultâneas sem que uma conexão lenta trave todas as outras.
+        Com <code>O_NONBLOCK</code>, <code>recv()</code>/<code>send()</code>/<code>read()</code> nunca travam o processo: o servidor só chama essas funções depois de o <code>poll()</code> avisar que o fd está pronto, então um cliente lento não trava os outros. Quem decide é só o valor de retorno: <code>&lt;= 0</code> em <code>recv()</code>/<code>send()</code>/<code>read()</code>/<code>write()</code> encerra a conexão.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">static time_t</span> SocketUtils::<span class="name">getCurrentTime</span>()
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Relógio único</div>
+        <div class="func-text">Retorna <code>std::time(NULL)</code> (segundos). Todo o código de timeout (<code>lastActivity</code>, <code>cgiLastOutput</code>, <code>checkTimeouts()</code>) usa essa função, então a resolução de todos os timeouts é de 1 segundo.</div>
       </div>
       <div class="box box-note">
-        <strong>Por que SocketUtils não pode ser instanciada?</strong> O construtor padrão, copy constructor, operator= e destrutor são todos privados. A classe é uma coleção de funções estáticas utilitárias — um "namespace com restrições". Instanciar não faria sentido pois não guarda estado. Este padrão é chamado de "utility class".
+        <strong>Por que SocketUtils não pode ser instanciada?</strong> O construtor padrão, copy constructor, operator= e destrutor são todos privados. A classe é uma coleção de funções estáticas — um "namespace com restrições". Este padrão é chamado de "utility class".
       </div>
     </div>
   </div>
@@ -231,55 +246,80 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s2">
   <div class="sec-head">
     <span class="sec-num">02</span>
-    <span class="sec-title">Client — construtor e destrutor</span>
-    <span class="sec-file">Client.cpp / Client.hpp</span>
+    <span class="sec-title">Client — estados e ciclo de vida</span>
+    <span class="sec-file">Client.hpp / Client.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="name">Client</span>(<span class="type">int</span> <span class="param">f</span>, <span class="type">int</span> <span class="param">s</span>)
+      <span class="kw">enum</span> Client::<span class="name">State</span> { READING_HEADERS, READING_BODY, FLUSHING_BODY, CGI_RUNNING, SENDING }
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">A lista de inicialização — todos os 18 atributos</div>
-        <div class="func-text">Todos os atributos são inicializados na lista de inicialização antes do corpo do construtor. Isso é obrigatório em C++ para garantir valores determinísticos — atributos não inicializados têm valores lixo. O corpo do construtor faz apenas <code>memset(cgiTmpPath, 0, sizeof(cgiTmpPath))</code> — zerando o array de chars que não pode ser inicializado diretamente na lista.</div>
+        <div class="func-label">A máquina de estados de uma conexão</div>
+        <div class="func-text">Todo Client começa em <code>READING_HEADERS</code> e só avança para a frente (exceto que qualquer erro pula direto para <code>SENDING</code> via <code>respondError()</code>).</div>
+      </div>
+      <div class="chain">
+        <span class="ch blue">READING_HEADERS</span>
+        <span class="arr">→</span>
+        <span class="ch blue">READING_BODY</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">FLUSHING_BODY</span>
+        <span class="arr">→</span>
+        <span class="ch purple">CGI_RUNNING</span>
+        <span class="arr">→</span>
+        <span class="ch green">SENDING</span>
+      </div>
+      <table class="detail">
+        <thead><tr><th>Estado</th><th>O que acontece</th><th>Sai quando</th></tr></thead>
+        <tbody>
+          <tr><td>READING_HEADERS</td><td>acumula bytes em <code>headerBuffer</code> até achar <code>\r\n\r\n</code> (máx. <code>MAX_HEADER_SIZE</code> = 16 KB, senão 431)</td><td><code>onHeadersComplete()</code> cria <code>HttpRequest</code> e decide o que fazer com o body</td></tr>
+          <tr><td>READING_BODY</td><td>cada <code>recv()</code> passa por <code>decodeBody()</code> e o resultado vai para o CGI, upload ou memória</td><td>decoder devolve <code>BODY_DONE</code> → <code>bodyComplete()</code></td></tr>
+          <tr><td>FLUSHING_BODY</td><td>body já recebido; espera os dados em memória serem gravados em disco pela <code>FileQueue</code></td><td><code>files.idle()</code> → <code>progress()</code> inicia o CGI ou monta a resposta</td></tr>
+          <tr><td>CGI_RUNNING</td><td>processo filho rodando; o pipe de saída é lido no <code>poll()</code></td><td>pipe fechou + processo saiu + arquivo de saída gravado → <code>finishCgi()</code></td></tr>
+          <tr><td>SENDING</td><td>resposta em <code>sendBuffer</code> (e arquivo lido sob demanda); <code>send()</code> no <code>POLLOUT</code></td><td>tudo enviado → conexão removida (ou aguarda lingering)</td></tr>
+        </tbody>
+      </table>
+      <div class="box box-why">
+        Separar <code>FLUSHING_BODY</code> de <code>READING_BODY</code> permite que o socket termine de ler enquanto o disco ainda está gravando: o servidor nunca chama <code>write()</code> num arquivo sem o <code>poll()</code> ter dito que ele está pronto, e nunca decide (CGI ou resposta) antes de o body estar inteiro em disco.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="name">Client</span>(<span class="type">int</span> <span class="param">socketFd</span>, <span class="type">int</span> <span class="param">listenFd</span>, <span class="type">unsigned long</span> <span class="param">clientId</span>, <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">addr</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Lista de inicialização — valores sentinela</div>
+        <div class="func-text">Todos os atributos escalares são inicializados na lista de inicialização (atributos não inicializados têm valor lixo). Pontos importantes: <code>state(READING_HEADERS)</code>, <code>lastActivity</code> = agora, <code>cgiPid(-1)</code>, <code>cgiPipe(-1)</code>, <code>responseFd(-1)</code>. Os ponteiros <code>request</code>, <code>server</code> e <code>response</code> começam em <code>NULL</code> — só são criados quando os headers chegam.</div>
       </div>
       <div class="code-block">
-        <div class="code-file">Client.cpp — construtor</div>
-        <pre>Client::Client(<span class="type">int</span> <span class="var">f</span>, <span class="type">int</span> <span class="var">s</span>) :
-    <span class="var">sending100Continue</span>(<span class="kw">false</span>),
-    <span class="var">cgiRunning</span>(<span class="kw">false</span>),
-    <span class="var">cgiPid</span>(-<span class="num">1</span>),        <span class="cmt">// -1 = sem processo CGI ativo</span>
-    <span class="var">cgiPipeOut</span>(-<span class="num">1</span>),   <span class="cmt">// -1 = pipe não aberto</span>
-    <span class="var">cgiTmpFd</span>(-<span class="num">1</span>),
-    <span class="var">cgiTotalOutput</span>(<span class="num">0</span>),
-    <span class="var">cgiStartTime</span>(<span class="num">0</span>),
-    <span class="var">fd</span>(<span class="var">f</span>),             <span class="cmt">// fd do socket do cliente</span>
-    <span class="var">serverFd</span>(<span class="var">s</span>),       <span class="cmt">// fd do socket de listen que aceitou essa conexão</span>
-    <span class="var">responseFileSize</span>(<span class="num">0</span>),
-    <span class="var">responseFileFd</span>(-<span class="num">1</span>), <span class="cmt">// -1 = sem arquivo aberto</span>
-    <span class="var">responseFileStartOffset</span>(<span class="num">0</span>),
-    <span class="var">responseSendOffset</span>(<span class="num">0</span>),
-    <span class="var">responseHeaderSize</span>(<span class="num">0</span>),
-    <span class="var">cacheOffset</span>(<span class="num">0</span>),
-    <span class="var">requestComplete</span>(<span class="kw">false</span>),
-    <span class="var">responseComplete</span>(<span class="kw">false</span>),
-    <span class="var">fileBasedResponse</span>(<span class="kw">false</span>),
-    <span class="var">deleteFileOnClose</span>(<span class="kw">false</span>),
-    <span class="var">headersParsed</span>(<span class="kw">false</span>),
-    <span class="var">headerEnd</span>(<span class="num">0</span>),
-    <span class="var">contentLength</span>(<span class="num">0</span>),
-    <span class="var">needs100Continue</span>(<span class="kw">false</span>),
-    <span class="var">hasSent100Continue</span>(<span class="kw">false</span>)
-{
-    <span class="type">std::memset</span>(<span class="var">cgiTmpPath</span>, <span class="num">0</span>, <span class="kw">sizeof</span>(<span class="var">cgiTmpPath</span>)); <span class="cmt">// zera o char[64]</span>
-}</pre>
+        <div class="code-file">Client.cpp — construtor (trecho)</div>
+        <pre>Client::Client(<span class="type">int</span> <span class="var">socketFd</span>, <span class="type">int</span> <span class="var">listenFd</span>, <span class="type">unsigned long</span> <span class="var">clientId</span>, <span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="var">addr</span>) :
+    <span class="var">fd</span>(<span class="var">socketFd</span>),
+    <span class="var">serverFd</span>(<span class="var">listenFd</span>),      <span class="cmt">// socket de listen que aceitou a conexão</span>
+    <span class="var">id</span>(<span class="var">clientId</span>),           <span class="cmt">// identificador único (nunca reutilizado)</span>
+    <span class="var">remoteAddr</span>(<span class="var">addr</span>),
+    <span class="var">state</span>(READING_HEADERS),
+    <span class="var">lastActivity</span>(SocketUtils::<span class="fn">getCurrentTime</span>()),
+    ...
+    <span class="var">cgiPid</span>(-<span class="num">1</span>),
+    <span class="var">cgiPipe</span>(-<span class="num">1</span>),
+    ...
+    <span class="var">responseFd</span>(-<span class="num">1</span>),
+    ...
+    {}</pre>
       </div>
       <div class="box box-note">
-        <strong>Por que -1 para fds?</strong> Fds válidos são sempre >= 0. Usar -1 como sentinela é o padrão POSIX — permite checar <code>if (cgiPipeIn >= 0)</code> antes de fechar ou usar. Isso evita double-close (fechar um fd já fechado — comportamento indefinido que pode fechar outro fd aberto com o mesmo número).
+        <strong>Por que -1 para fds?</strong> Fds válidos são sempre &gt;= 0. Usar -1 como sentinela permite checar <code>if (cgiPipe &gt;= 0)</code> antes de fechar, evitando double-close (fechar um fd já fechado pode fechar outro fd aberto com o mesmo número).
       </div>
       <div class="box box-note">
-        <strong>serverFd</strong> guarda qual socket de listen aceitou essa conexão. É usado em <code>WebServ::getServerForRequest()</code> para identificar qual <code>ServerConfig</code> corresponde — quando dois servidores têm o mesmo <code>server_name</code> mas portas diferentes, a porta do socket de origem determina o servidor correto.
+        <strong>id</strong> vem de <code>++nextClientId</code> no WebServ. O número do fd é reaproveitado pelo kernel assim que um socket é fechado; o <code>id</code> nunca é. É ele que o <code>Slot</code> do poll usa para saber se o fd ainda pertence ao mesmo cliente (veja a seção 06).
+      </div>
+      <div class="box box-note">
+        <strong>serverFd</strong> guarda qual socket de listen aceitou a conexão. É usado em <code>WebServ::getServerForRequest()</code>: entre os servers que escutam naquele host:porta, escolhe-se o cujo <code>server_name</code> bate com o header Host (ou o primeiro declarado).
       </div>
     </div>
   </div>
@@ -289,21 +329,24 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Responsabilidades do destrutor — RAII</div>
-        <div class="func-text">O destrutor do Client é o ponto central de liberação de recursos. Implementa o princípio RAII.</div>
+        <div class="func-text">É o ponto central de liberação de recursos do cliente (exceto o socket, fechado por <code>removeClient()</code>).</div>
       </div>
       <div class="code-block">
         <div class="code-file">Client.cpp — ~Client()</div>
-        <pre><span class="kw">if</span> (<span class="var">responseFileFd</span> >= <span class="num">0</span>)
-    <span class="fn">close</span>(<span class="var">responseFileFd</span>);                  <span class="cmt">// fecha arquivo estático ou tmp do CGI</span>
-<span class="kw">if</span> (!<span class="var">responseFilePath</span>.<span class="fn">empty</span>() && <span class="var">deleteFileOnClose</span>)
-    <span class="fn">std::remove</span>(<span class="var">responseFilePath</span>.<span class="fn">c_str</span>());   <span class="cmt">// deleta arquivo tmp do CGI (std::remove)</span>
-<span class="kw">if</span> (<span class="var">cgiPipeOut</span> >= <span class="num">0</span>) <span class="fn">close</span>(<span class="var">cgiPipeOut</span>);
-<span class="kw">if</span> (<span class="var">cgiTmpFd</span> >= <span class="num">0</span>)   <span class="fn">close</span>(<span class="var">cgiTmpFd</span>);     <span class="cmt">// fecha fd do arquivo tmp</span>
-<span class="kw">if</span> (<span class="var">cgiTmpPath</span>[<span class="num">0</span>])                           <span class="cmt">// [0] != '\0' → path foi preenchido</span>
-    <span class="fn">std::remove</span>(<span class="var">cgiTmpPath</span>);               <span class="cmt">// deleta arquivo tmp se ainda existir</span></pre>
+        <pre><span class="var">files</span>.<span class="fn">abort</span>();                         <span class="cmt">// fecha arquivos ainda abertos da FileQueue</span>
+<span class="kw">if</span> (<span class="var">responseFd</span> &gt;= <span class="num">0</span>)
+    <span class="fn">close</span>(<span class="var">responseFd</span>);                 <span class="cmt">// arquivo da resposta</span>
+<span class="kw">if</span> (<span class="var">cgiPipe</span> &gt;= <span class="num">0</span>)
+    <span class="fn">close</span>(<span class="var">cgiPipe</span>);                   <span class="cmt">// pipe de saída do CGI</span>
+<span class="kw">if</span> (!<span class="var">reqTmpPath</span>.<span class="fn">empty</span>())
+    <span class="fn">std::remove</span>(<span class="var">reqTmpPath</span>.<span class="fn">c_str</span>());   <span class="cmt">// body da requisição (stdin do CGI)</span>
+<span class="kw">if</span> (!<span class="var">cgiTmpPath</span>.<span class="fn">empty</span>())
+    <span class="fn">std::remove</span>(<span class="var">cgiTmpPath</span>.<span class="fn">c_str</span>());   <span class="cmt">// body da saída do CGI</span>
+<span class="kw">delete</span> <span class="var">request</span>;
+<span class="kw">delete</span> <span class="var">response</span>;</pre>
       </div>
       <div class="box box-warn">
-        O destrutor tem <strong>dois</strong> caminhos para deletar o arquivo temporário do CGI: <code>responseFilePath</code> + <code>deleteFileOnClose</code> (para o caso em que <code>setFileResponse()</code> foi chamado com o tmp) e <code>cgiTmpPath</code> (para o caso em que o CGI estava rodando mas nunca chegou ao <code>finishCgi()</code>). Em ambos os casos usa <code>std::remove()</code> — equivalente ao <code>unlink()</code> POSIX. Isso garante que nenhum arquivo temporário fica para trás.
+        O destrutor <strong>não</strong> mata o processo CGI — isso é feito antes por <code>stopCgi()</code> (chamado em <code>removeClient()</code>) para o filho não virar zombie. Os arquivos temporários (<code>/tmp/webserv_req_…</code> e <code>/tmp/webserv_cgi_…</code>, nomes gerados por <code>Client::makeTempPath()</code>) são apagados com <code>std::remove()</code>, mesmo se a conexão cair no meio.
       </div>
     </div>
   </div>
@@ -313,21 +356,45 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s3">
   <div class="sec-head">
     <span class="sec-num">03</span>
-    <span class="sec-title">Client — acumulação do buffer de requisição</span>
+    <span class="sec-title">Client — decodificação do corpo</span>
     <span class="sec-file">Client.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> Client::<span class="name">appendRequest</span>(<span class="kw">const</span> <span class="type">char</span> *<span class="param">buffer</span>, <span class="type">ssize_t</span> <span class="param">bytes</span>)
+      <span class="type">BodyStatus</span> Client::<span class="name">decodeBody</span>(<span class="kw">const</span> <span class="type">char</span> *<span class="param">data</span>, <span class="type">size_t</span> <span class="param">len</span>, <span class="type">std::string</span> &amp;<span class="param">out</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">O que faz</div>
-        <div class="func-text">Chama <code>requestBuffer.append(buffer, bytes)</code>. Esse método de <code>std::string</code> adiciona exatamente <code>bytes</code> caracteres do <code>buffer</code> ao final da string — correto para dados binários que podem conter <code>\0</code>. O <code>requestBuffer</code> acumula todos os dados de uma requisição que pode chegar fragmentada em múltiplos <code>recv()</code>.</div>
+        <div class="func-text">Recebe bytes crus do socket (já depois dos headers) e acrescenta em <code>out</code> apenas os bytes do <strong>corpo</strong>, sem o enquadramento. Devolve <code>BODY_PARTIAL</code> (falta mais), <code>BODY_DONE</code> (corpo inteiro) ou <code>BODY_ERROR</code> (chunked malformado). Atualiza <code>bodyReceived</code>.<br><br>
+        <strong>Content-Length:</strong> copia no máximo <code>contentLength - bodyReceived</code> bytes — o que sobrar na mesma leitura não é corpo e é ignorado. Termina quando <code>bodyReceived == contentLength</code>.<br>
+        <strong>Transfer-Encoding: chunked:</strong> delega a <code>decodeChunked()</code>.</div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">Client.cpp — decodeBody()</div>
+        <pre><span class="kw">if</span> (<span class="var">chunked</span>)
+    <span class="kw">return</span> (<span class="fn">decodeChunked</span>(<span class="var">data</span>, <span class="var">len</span>, <span class="var">out</span>));
+<span class="type">size_t</span> <span class="var">missing</span> = <span class="var">contentLength</span> - <span class="var">bodyReceived</span>;
+<span class="type">size_t</span> <span class="var">take</span> = <span class="var">len</span> &lt; <span class="var">missing</span> ? <span class="var">len</span> : <span class="var">missing</span>;
+<span class="var">out</span>.<span class="fn">append</span>(<span class="var">data</span>, <span class="var">take</span>);
+<span class="var">bodyReceived</span> += <span class="var">take</span>;
+<span class="kw">return</span> (<span class="var">bodyReceived</span> == <span class="var">contentLength</span> ? BODY_DONE : BODY_PARTIAL);</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="type">BodyStatus</span> Client::<span class="name">decodeChunked</span>(<span class="kw">const</span> <span class="type">char</span> *<span class="param">data</span>, <span class="type">size_t</span> <span class="param">len</span>, <span class="type">std::string</span> &amp;<span class="param">out</span>) &nbsp; <span class="cmt">// private</span>
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Decodificador incremental com estado</div>
+        <div class="func-text">Formato: <code>&lt;tamanho em hex&gt;[;ext]\r\n&lt;dados&gt;\r\n</code> repetido, terminando com <code>0\r\n</code>, trailers opcionais e uma linha vazia. Como um chunk pode ser cortado em qualquer byte entre dois <code>recv()</code>, o decodificador guarda onde parou em <code>chunkState</code>: <code>CHUNK_SIZE → CHUNK_DATA → CHUNK_DATA_END → CHUNK_SIZE …</code> e, depois do chunk de tamanho 0, <code>CHUNK_TRAILER → CHUNK_DONE</code>. Linhas de controle são montadas em <code>chunkLine</code> (limite de 1024 bytes); <code>chunkRemaining</code> conta os bytes do chunk atual.</div>
       </div>
       <div class="box box-why">
-        TCP é um protocolo de stream — não preserva fronteiras de mensagem. Uma requisição HTTP de 5KB pode chegar em 3 recv(): 2KB, 2KB, 1KB. Por isso acumulamos em buffer e só processamos quando <code>isRequestComplete()</code> confirma que temos tudo.
+        TCP é um stream — não preserva fronteiras de mensagem. Uma requisição pode chegar em pedaços de qualquer tamanho. Por isso o decodificador é uma máquina de estados que consome byte a byte e lembra onde parou, em vez de esperar o corpo todo em memória. Tamanho de chunk inválido (não-hex, vazio, &gt; 15 dígitos) devolve <code>BODY_ERROR</code> → resposta 400.
       </div>
     </div>
   </div>
@@ -337,18 +404,35 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s4">
   <div class="sec-head">
     <span class="sec-num">04</span>
-    <span class="sec-title">Client — os dois modos de resposta</span>
+    <span class="sec-title">Client — fila de envio e predicados de estado</span>
     <span class="sec-file">Client.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> Client::<span class="name">setResponse</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">response</span>)
+      <span class="kw">void</span> Client::<span class="name">queueResponse</span>(<span class="kw">const</span> <span class="type">std::string</span> &amp;<span class="param">data</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Modo buffer — toda a resposta em memória</div>
-        <div class="func-text">Copia a string completa (header + body) para <code>responseBuffer</code>. Zera todos os offsets. Seta <code>fileBasedResponse = false</code>. Usado para: respostas de erro, respostas curtas (autoindex, POST, DELETE), 100-Continue, respostas de sessão.</div>
+        <div class="func-label">Um único buffer de envio</div>
+        <div class="func-text">A resposta (headers + corpo em memória) vai para <code>sendBuffer</code>; <code>sendOffset</code> marca quanto já foi enviado. Se tudo o que estava na fila já foi enviado (<code>sendOffset == sendBuffer.length()</code>), o buffer é esvaziado antes de acrescentar. Respostas de arquivo (estático ou saída do CGI) entram aos poucos: <code>handleFileRead()</code> lê um pedaço do arquivo e o acrescenta aqui.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">bool</span> Client::<span class="name">hasPendingSend</span>() <span class="kw">const</span> &nbsp; <span class="kw">bool</span> Client::<span class="name">needsFileRead</span>() <span class="kw">const</span> &nbsp; <span class="kw">bool</span> Client::<span class="name">isDone</span>() <span class="kw">const</span> &nbsp; <span class="kw">bool</span> Client::<span class="name">requestPending</span>() <span class="kw">const</span>
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">As perguntas que o buildPollSet() faz</div>
+        <div class="func-text">
+          <code>hasPendingSend()</code> — há bytes em <code>sendBuffer</code> ainda não enviados (<code>sendOffset &lt; sendBuffer.length()</code>) → registra <code>POLLOUT</code> no socket.<br>
+          <code>needsFileRead()</code> — há arquivo de resposta aberto, ainda com bytes por ler (<code>responseRemaining &gt; 0</code>) e o buffer de envio está vazio → registra <code>POLLIN</code> no <code>responseFd</code>. Só lê o próximo pedaço quando o anterior foi enviado: é a contrapressão do lado da resposta.<br>
+          <code>isDone()</code> — estado <code>SENDING</code>, resposta pronta (<code>responseReady</code>), nada pendente e nada por ler do arquivo.<br>
+          <code>requestPending()</code> — ainda pode haver bytes da requisição a caminho (body incompleto, ou headers recusados antes de o enquadramento do body ser conhecido). Usado para decidir se a conexão precisa ficar lendo depois de uma resposta antecipada.
+        </div>
       </div>
     </div>
   </div>
@@ -358,26 +442,53 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s5">
   <div class="sec-head">
     <span class="sec-num">05</span>
-    <span class="sec-title">Client — isRequestComplete() e isCgiTimedOut()</span>
-    <span class="sec-file">Client.cpp</span>
+    <span class="sec-title">FileQueue — escrever em arquivos só quando o poll() deixa</span>
+    <span class="sec-file">FileQueue.cpp / FileQueue.hpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">bool</span> Client::<span class="name">isRequestComplete</span>()
+      <span class="kw">class</span> <span class="name">FileQueue</span> &nbsp; <span class="kw">static const</span> <span class="type">size_t</span> BUFFER_LIMIT = <span class="num">1024</span> * <span class="num">1024</span>
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Fase 1 — parse de headers</div>
-        <div class="func-text">A flag <code>headersParsed</code> garante que a fase de parse de headers roda apenas na primeira chamada em que os headers chegaram completos.</div>
+        <div class="func-label">Por que existe</div>
+        <div class="func-text">O subject exige que <strong>toda</strong> leitura/escrita passe pelo <code>poll()</code> — inclusive arquivos regulares. Cada Client tem uma <code>FileQueue files</code>. Ela guarda uma fila de <em>jobs</em> (<code>fd</code>, <code>path</code>, <code>data</code> pendente, <code>finished</code>, <code>removeOnAbort</code>) e a soma dos bytes em memória em <code>buffered</code>. Quem produz dados (body da requisição, upload multipart, saída do CGI) chama <code>append()</code>; quem grava de fato é <code>writeSome()</code>, chamado só quando o <code>poll()</code> reportou <code>POLLOUT</code> no arquivo.</div>
       </div>
-      <div class="func-section">
-        <div class="func-label">Fase 2 — verificação de completude do body</div>
-        <div class="func-text">Três casos após os headers estarem parsados:<br>
-        <strong>a) Content-Length declarado:</strong> espera <code>requestBuffer.length() >= headerEnd + 4 + contentLength</code>. O <code>+4</code> é para os 4 bytes do <code>\r\n\r\n</code>.<br>
-        <strong>b) Transfer-Encoding: chunked:</strong> espera que o buffer termine com <code>"0\r\n\r\n"</code>.<br>
-        <strong>c) Nenhum dos dois:</strong> requisição sem body — completa assim que os headers chegaram.
-        </div>
+      <table class="detail">
+        <thead><tr><th>Método</th><th>O que faz</th></tr></thead>
+        <tbody>
+          <tr><td>start(fd, path, removeOnAbort)</td><td>enfileira um novo arquivo (já aberto) como job</td></tr>
+          <tr><td>append(data, len)</td><td>junta os bytes ao último job e soma em <code>buffered</code> (não escreve nada)</td></tr>
+          <tr><td>finish()</td><td>marca o último job como finalizado e fecha os que já estiverem vazios (<code>settle()</code>)</td></tr>
+          <tr><td>pendingFd()</td><td>fd do primeiro job se ele tem dados a gravar, senão -1 — é o que o <code>buildPollSet()</code> registra com <code>POLLOUT</code></td></tr>
+          <tr><td>writeSome()</td><td>um <code>write()</code> do que estiver pendente no primeiro job; devolve <code>false</code> se o retorno for <code>&lt;= 0</code></td></tr>
+          <tr><td>idle()</td><td><code>true</code> quando <code>buffered == 0</code> e o primeiro job (se houver) não está só aguardando finalização</td></tr>
+          <tr><td>full()</td><td><code>buffered &gt;= BUFFER_LIMIT</code> (1 MB) — o sinal de contrapressão</td></tr>
+          <tr><td>abort()</td><td>fecha todos os fds e apaga (<code>std::remove</code>) os jobs com <code>removeOnAbort</code></td></tr>
+          <tr><td>collectFds(fds)</td><td>lista os fds abertos — usado para o filho do CGI fechar o que não é dele</td></tr>
+        </tbody>
+      </table>
+      <div class="code-block">
+        <div class="code-file">FileQueue.cpp — writeSome()</div>
+        <pre><span class="kw">bool</span> FileQueue::<span class="fn">writeSome</span>() {
+    <span class="kw">if</span> (<span class="var">jobs</span>.<span class="fn">empty</span>() || <span class="var">jobs</span>.<span class="fn">front</span>().<span class="var">data</span>.<span class="fn">empty</span>())
+        <span class="kw">return</span> (<span class="kw">true</span>);
+    <span class="type">Job</span> &amp;<span class="var">job</span> = <span class="var">jobs</span>.<span class="fn">front</span>();
+    <span class="type">ssize_t</span> <span class="var">written</span> = <span class="fn">write</span>(<span class="var">job</span>.<span class="var">fd</span>, <span class="var">job</span>.<span class="var">data</span>.<span class="fn">data</span>(), <span class="var">job</span>.<span class="var">data</span>.<span class="fn">length</span>());
+    <span class="kw">if</span> (<span class="var">written</span> &lt;= <span class="num">0</span>)
+        <span class="kw">return</span> (<span class="kw">false</span>);
+    <span class="var">job</span>.<span class="var">data</span>.<span class="fn">erase</span>(<span class="num">0</span>, <span class="var">written</span>);
+    <span class="var">buffered</span> -= <span class="var">written</span>;
+    <span class="fn">settle</span>();
+    <span class="kw">return</span> (<span class="kw">true</span>);
+}</pre>
+      </div>
+      <div class="box box-why">
+        <strong>Contrapressão (backpressure).</strong> Se o cliente envia mais rápido do que o disco grava (ou o CGI cospe saída mais rápido do que gravamos), <code>buffered</code> cresceria sem limite. Quando <code>full()</code> fica verdadeiro, o <code>buildPollSet()</code> simplesmente <em>deixa de registrar <code>POLLIN</code></em> no socket (em <code>READING_BODY</code>) ou no pipe do CGI. O kernel enche o buffer TCP / do pipe e o outro lado desacelera sozinho. Quando a fila drena, o <code>POLLIN</code> volta.
+      </div>
+      <div class="box box-note">
+        As páginas de erro não passam por aqui em tempo de execução: são lidas <strong>uma vez no carregamento da configuração</strong> (<code>errorPageContent</code> em <code>ServerConfig</code>), antes de o loop começar.
       </div>
     </div>
   </div>
@@ -387,8 +498,55 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s6">
   <div class="sec-head">
     <span class="sec-num">06</span>
-    <span class="sec-title">WebServ — setupServers() e run()</span>
+    <span class="sec-title">WebServ — setupServers(), buildPollSet() e run()</span>
     <span class="sec-file">WebServ.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">setupServers</span>()
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Um socket por host:porta distinto</div>
+        <div class="func-text">Percorre cada <code>ServerConfig</code> e cada <code>ListenAddress</code> dele. Se já existe socket para o mesmo <code>addr</code>+<code>port</code> em <code>serverSockets</code>, pula (vários servers virtuais compartilham o mesmo socket). Caso contrário chama <code>SocketUtils::createListeningSocket()</code> e guarda <code>serverSockets[listenFd] = listens[j]</code>. Qualquer falha lança <code>std::runtime_error</code> com o <code>host:porta</code> — e é fatal (o <code>main</code> imprime e sai com 1).</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">buildPollSet</span>(<span class="type">std::vector&lt;struct pollfd&gt;</span> &amp;<span class="param">pollfds</span>, <span class="type">std::vector&lt;Slot&gt;</span> &amp;<span class="param">slots</span>, <span class="type">std::vector&lt;int&gt;</span> &amp;<span class="param">waitingCgi</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">O conjunto do poll() é reconstruído a cada volta</div>
+        <div class="func-text">O vetor <code>pollfds</code> é uma variável local do <code>run()</code>. A cada iteração o vetor é limpo e remontado a partir do <em>estado</em> de cada Client — assim nunca fica fd "esquecido" no conjunto. Para cada fd registrado, um <code>Slot</code> paralelo (mesmo índice) diz de quem ele é: <code>{ type, clientFd, clientId }</code>, com <code>type</code> em <code>SLOT_LISTEN, SLOT_CLIENT, SLOT_CGI_PIPE, SLOT_FILE_WRITE, SLOT_FILE_READ</code>.</div>
+      </div>
+      <table class="detail">
+        <thead><tr><th>Slot</th><th>Registrado quando</th><th>Evento</th></tr></thead>
+        <tbody>
+          <tr><td>SLOT_LISTEN</td><td>sempre, um por socket de escuta</td><td>POLLIN</td></tr>
+          <tr><td>SLOT_CLIENT</td><td>sempre, um por cliente</td><td>POLLOUT se <code>hasPendingSend()</code>; POLLIN se <code>!inputClosed</code> e estado é <code>READING_HEADERS</code>, <code>SENDING</code> ou <code>READING_BODY</code> com <code>!files.full()</code></td></tr>
+          <tr><td>SLOT_FILE_WRITE</td><td><code>files.pendingFd() &gt;= 0</code></td><td>POLLOUT</td></tr>
+          <tr><td>SLOT_FILE_READ</td><td><code>needsFileRead()</code></td><td>POLLIN no <code>responseFd</code></td></tr>
+          <tr><td>SLOT_CGI_PIPE</td><td><code>cgiPipe &gt;= 0</code> e <code>!files.full()</code></td><td>POLLIN</td></tr>
+        </tbody>
+      </table>
+      <div class="code-block">
+        <div class="code-file">WebServ.cpp — buildPollSet() — registro do socket do cliente</div>
+        <pre><span class="type">short</span> <span class="var">events</span> = <span class="num">0</span>;
+<span class="kw">if</span> (<span class="var">c</span>.<span class="fn">hasPendingSend</span>())
+    <span class="var">events</span> |= POLLOUT;
+<span class="kw">if</span> (!<span class="var">c</span>.<span class="var">inputClosed</span> &amp;&amp; (<span class="var">c</span>.<span class="var">state</span> == Client::READING_HEADERS || <span class="var">c</span>.<span class="var">state</span> == Client::SENDING
+    || (<span class="var">c</span>.<span class="var">state</span> == Client::READING_BODY &amp;&amp; !<span class="var">c</span>.<span class="var">files</span>.<span class="fn">full</span>())))
+    <span class="var">events</span> |= POLLIN;
+<span class="fn">addSlot</span>(<span class="var">pollfds</span>, <span class="var">slots</span>, <span class="var">c</span>.<span class="var">fd</span>, <span class="var">events</span>, SLOT_CLIENT, &amp;<span class="var">c</span>);</pre>
+      </div>
+      <div class="box box-why">
+        <strong>Por que o <code>clientId</code> no Slot?</strong> Durante uma volta, um handler pode fechar um cliente e um <code>accept()</code> logo depois pode receber <em>o mesmo número de fd</em>. Um evento antigo ainda pendente no vetor apontaria para o cliente novo. <code>findClient(fd, id)</code> só devolve o Client se o <code>id</code> também bater; caso contrário o evento é ignorado.
+      </div>
+    </div>
   </div>
 
   <div class="func">
@@ -397,11 +555,36 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Estrutura do loop — duas fases por iteração</div>
+        <div class="func-label">O loop — um único poll()</div>
         <div class="func-text">
-          <strong>Fase 1 — Timeout de CGI:</strong> antes de chamar poll(), itera sobre todos os clients e checa <code>isCgiTimedOut()</code>. Se timed out: mata o processo com <code>kill(SIGKILL)</code>, recolhe com <code>waitpid(status, 0)</code> bloqueante, prepara resposta 504, limpa pipes e referências no <code>cgiPipeToClient</code>.<br><br>
-          <strong>Fase 2 — Processar revents:</strong> a chamada <code>poll(&pollfds[0], pollfds.size(), 1000)</code> bloqueia até 1 segundo. Itera sobre os fds prontos. Categoriza: serverSocket (accept), cgiPipe (cgiRead), clienteFd (clientRead, clientWrite ou erro). Após cada handler: <code>break</code>.
+          <strong>1.</strong> <code>buildPollSet()</code> remonta o conjunto.<br>
+          <strong>2.</strong> <code>poll(&amp;pollfds[0], pollfds.size(), waitingCgi.empty() ? 1000 : 10)</code> — espera até 1 s; ou apenas 10 ms se algum CGI já fechou a saída mas ainda não saiu (<code>waitingCgi</code>), para reapontá-lo logo com <code>waitpid(WNOHANG)</code>. Retorno negativo (poll interrompido, por exemplo por sinal) volta ao topo, onde <code>isRunning</code> é reavaliado.<br>
+          <strong>3.</strong> Para cada fd com <code>revents != 0</code>, chama <code>handleEvent()</code> dentro de <code>try/catch</code> — uma exceção num cliente vai para <code>handleFailure()</code> e não derruba o servidor.<br>
+          <strong>4.</strong> Para cada cliente em <code>waitingCgi</code>, chama <code>progress()</code> (confere se o CGI já saiu).<br>
+          <strong>5.</strong> Uma vez por segundo (quando <code>getCurrentTime()</code> muda), <code>checkTimeouts()</code>.
         </div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">WebServ.cpp — run()</div>
+        <pre><span class="kw">while</span> (<span class="var">isRunning</span>) {
+    <span class="fn">buildPollSet</span>(<span class="var">pollfds</span>, <span class="var">slots</span>, <span class="var">waitingCgi</span>);
+    <span class="type">int</span> <span class="var">ret</span> = <span class="fn">poll</span>(&amp;<span class="var">pollfds</span>[<span class="num">0</span>], <span class="var">pollfds</span>.<span class="fn">size</span>(), <span class="var">waitingCgi</span>.<span class="fn">empty</span>() ? <span class="num">1000</span> : <span class="num">10</span>);
+    <span class="kw">if</span> (<span class="var">ret</span> &lt; <span class="num">0</span>)
+        <span class="kw">continue</span>;
+    <span class="kw">for</span> (<span class="type">size_t</span> <span class="var">i</span> = <span class="num">0</span>; <span class="var">i</span> &lt; <span class="var">pollfds</span>.<span class="fn">size</span>(); ++<span class="var">i</span>) {
+        <span class="kw">if</span> (<span class="var">pollfds</span>[<span class="var">i</span>].<span class="var">revents</span> == <span class="num">0</span>)
+            <span class="kw">continue</span>;
+        <span class="kw">try</span> { <span class="fn">handleEvent</span>(<span class="var">pollfds</span>[<span class="var">i</span>], <span class="var">slots</span>[<span class="var">i</span>]); }
+        <span class="kw">catch</span> (<span class="kw">const</span> <span class="type">std::exception</span> &amp;<span class="var">e</span>) { ... <span class="fn">handleFailure</span>(<span class="var">slots</span>[<span class="var">i</span>]); }
+    }
+    ... <span class="cmt">// progress() para waitingCgi; checkTimeouts() uma vez por segundo</span>
+}</pre>
+      </div>
+      <div class="box box-warn">
+        Há exatamente <strong>um</strong> <code>poll()</code> no programa. Ele é a única espera: sockets, pipes do CGI e arquivos regulares passam todos por ele. O loop nunca bloqueia em outra coisa.
+      </div>
+      <div class="box box-note">
+        <strong>Desligamento:</strong> <code>main</code> instala <code>WebServ::signalHandler</code> para SIGINT e SIGTERM; ele só faz <code>isRunning = 0</code> (<code>static volatile sig_atomic_t</code>). O loop sai, e o destrutor <code>~WebServ()</code> mata (<code>SIGKILL</code> + <code>waitpid</code>) os CGIs ainda vivos, fecha os sockets dos clientes e de escuta e deleta os Clients (que removem os arquivos temporários). O <code>SIGPIPE</code> é ignorado (<code>SIG_IGN</code>) para um <code>send()</code> num socket fechado não matar o processo.
       </div>
     </div>
   </div>
@@ -411,40 +594,115 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s7">
   <div class="sec-head">
     <span class="sec-num">07</span>
-    <span class="sec-title">WebServ — acceptNewConnection() e handleClientRead()</span>
+    <span class="sec-title">WebServ — handleEvent(), accept e leitura da requisição</span>
     <span class="sec-file">WebServ.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> WebServ::<span class="name">handleClientRead</span>(<span class="type">int</span> <span class="param">clientFd</span>)
+      <span class="kw">void</span> WebServ::<span class="name">handleEvent</span>(<span class="kw">const</span> <span class="type">struct pollfd</span> &amp;<span class="param">pfd</span>, <span class="kw">const</span> <span class="type">Slot</span> &amp;<span class="param">slot</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Passo a passo completo</div>
-        <div class="func-text">
-          <strong>1. recv()</strong> — lê até 65536 bytes. 0 → cliente fechou a conexão → <code>removeClient()</code>. Negativo → erro no socket (ex: conexão resetada pelo peer) → também <code>removeClient()</code>. Positivo → <code>client->appendRequest(buffer, bytesRead)</code> + <code>client->isRequestComplete()</code>.<br><br>
-          <strong>2. isRequestTooLarge()</strong> — verifica limite do body. Se exceder → 413 + POLLOUT.
-        </div>
+        <div class="func-label">No máximo uma leitura OU uma escrita por fd por volta</div>
+        <div class="func-text">Se o slot é de escuta com <code>POLLIN</code> → <code>acceptNewConnection()</code>. Senão busca o Client por <code>findClient(clientFd, clientId)</code> (ignora se não existir mais). Para o socket do cliente:<br>
+        • <code>POLLERR | POLLNVAL</code> → <code>removeClient()</code>.<br>
+        • <code>canWrite</code> = <code>POLLOUT</code> e há bytes pendentes; <code>canRead</code> = <code>POLLIN</code>.<br>
+        • Escreve se <code>canWrite</code> e (estado <code>SENDING</code> <em>ou</em> não há leitura possível); senão lê se <code>canRead</code>; senão, se só veio <code>POLLHUP</code>, remove. É um <code>if … else if</code>: <strong>nunca</strong> faz <code>send()</code> e <code>recv()</code> do mesmo cliente na mesma volta.<br>
+        Para os demais slots (<code>SLOT_CGI_PIPE</code>, <code>SLOT_FILE_WRITE</code>, <code>SLOT_FILE_READ</code>) chama <code>handleCgiRead()</code>, <code>handleFileWrite()</code> ou <code>handleFileRead()</code> — conferindo que o fd ainda é o atual do cliente. No fim, se o Client ainda existe, chama <code>progress()</code>.</div>
       </div>
       <div class="code-block">
-        <div class="code-file">WebServ.cpp — handleClientRead() — detecção de CGI e setup dos pipes</div>
-        <pre><span class="kw">if</span> (<span class="var">res</span>.<span class="fn">needsCgiExec</span>()) {
-    <span class="type">CgiProcess</span> <span class="var">proc</span> = <span class="type">CgiHandler</span>::<span class="fn">startCgi</span>(...);
-    <span class="kw">if</span> (!<span class="var">proc</span>.valid) { <span class="cmt">/* 500 */ return; }</span>
-    <span class="cmt">// copia estado do proc para o Client</span>
-    <span class="var">client</span>-><span class="var">cgiRunning</span>   = <span class="kw">true</span>;
-    <span class="var">client</span>-><span class="var">cgiPid</span>      = <span class="var">proc</span>.pid;
-    <span class="var">client</span>-><span class="var">cgiPipeOut</span>  = <span class="var">proc</span>.pipeOut; <span class="cmt">// só pipeOut — body vai ao CGI via arquivo</span>
-    <span class="var">client</span>-><span class="var">cgiTmpFd</span>    = <span class="var">proc</span>.tmpFd;
-    <span class="var">client</span>-><span class="var">cgiStartTime</span> = <span class="fn">time</span>(<span class="kw">NULL</span>);
-    <span class="cmt">// registra o pipeOut no poll — único pipe monitorado</span>
-    <span class="var">cgiPipeToClient</span>[<span class="var">client</span>-><span class="var">cgiPipeOut</span>] = <span class="var">clientFd</span>;
-    <span class="fn">addPollFd</span>(<span class="var">client</span>-><span class="var">cgiPipeOut</span>, POLLIN);
+        <div class="code-file">WebServ.cpp — handleEvent() — socket do cliente</div>
+        <pre><span class="kw">bool</span> <span class="var">canWrite</span> = (<span class="var">pfd</span>.<span class="var">revents</span> &amp; POLLOUT) &amp;&amp; <span class="var">client</span>-&gt;<span class="fn">hasPendingSend</span>();
+<span class="kw">bool</span> <span class="var">canRead</span> = (<span class="var">pfd</span>.<span class="var">revents</span> &amp; POLLIN) != <span class="num">0</span>;
+<span class="kw">if</span> (<span class="var">canWrite</span> &amp;&amp; (<span class="var">client</span>-&gt;<span class="var">state</span> == Client::SENDING || !<span class="var">canRead</span>))
+    <span class="fn">handleClientWrite</span>(*<span class="var">client</span>);
+<span class="kw">else if</span> (<span class="var">canRead</span>)
+    <span class="fn">handleClientRead</span>(*<span class="var">client</span>);
+<span class="kw">else if</span> (<span class="var">pfd</span>.<span class="var">revents</span> &amp; POLLHUP) {
+    <span class="fn">removeClient</span>(<span class="var">client</span>-&gt;<span class="var">fd</span>);
+    <span class="kw">return</span>;
 }</pre>
       </div>
       <div class="box box-why">
-        <strong>Sem pipeIn, sem handleCgiWrite().</strong> O body da requisição foi gravado em disco pelo Client durante o <code>recv()</code> (no arquivo <code>reqTmpPath</code>). O <code>CgiHandler::startCgi()</code> abre esse arquivo no filho e faz <code>dup2(bodyFd, STDIN_FILENO)</code> antes do <code>execve()</code> — o processo CGI lê o body diretamente do arquivo, sem que o pai precise enviar nada via pipe. Isso elimina toda a lógica de <code>POLLOUT/pipeIn</code> e simplifica o loop.
+        Em <code>SENDING</code> a escrita tem prioridade sobre a leitura: terminar de entregar a resposta vale mais que ler bytes que serão descartados (leitura em <code>SENDING</code> existe só para detectar fechamento do peer e para consumir o resto de uma requisição já respondida).
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">acceptNewConnection</span>(<span class="type">int</span> <span class="param">serverFd</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Aceita uma conexão</div>
+        <div class="func-text"><code>accept()</code> (retorno &lt; 0 → só retorna); <code>setNonBlocking(clientFd)</code> (se falhar, fecha e retorna); aumenta <code>SO_RCVBUF</code>/<code>SO_SNDBUF</code> para 1 MB; monta o IP do cliente em texto a partir de <code>ntohl(clientAddr.sin_addr.s_addr)</code> (vira <code>REMOTE_ADDR</code> do CGI); e cria <code>clients[clientFd] = new Client(clientFd, serverFd, ++nextClientId, addr)</code>. Não há registro em array de poll — o <code>buildPollSet()</code> da próxima volta já inclui o novo cliente.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">handleClientRead</span>(<span class="type">Client</span> &amp;<span class="param">client</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Passo a passo</div>
+        <div class="func-text">
+          <strong>1. recv()</strong> — um único <code>recv()</code> de até <code>IO_BUFFER_SIZE</code> (256 KB, buffer <code>static</code>). Retorno <code>&lt;= 0</code> → <code>removeClient()</code> (cobre fechamento limpo e erro). Exceção: se o peer fechou (<code>0</code>) enquanto estamos em <code>SENDING</code> com a resposta ainda não entregue, só marca <code>inputClosed = true</code> e continua enviando.<br><br>
+          <strong>2.</strong> Em <code>SENDING</code> os bytes lidos são descartados (resto de uma requisição já respondida) e a função retorna.<br><br>
+          <strong>3.</strong> Atualiza <code>lastActivity</code>. Em <code>READING_BODY</code> → <code>consumeBody()</code>. Em <code>READING_HEADERS</code> → acrescenta em <code>headerBuffer</code> e procura <code>\r\n\r\n</code> (a busca começa 3 bytes antes do fim anterior, para pegar o terminador cortado entre duas leituras). Sem terminador e &gt; <code>MAX_HEADER_SIZE</code> → 431. Com terminador: separa o que sobrou (começo do body) e chama <code>onHeadersComplete()</code>.
+        </div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">WebServ.cpp — handleClientRead() — início</div>
+        <pre><span class="kw">static</span> <span class="type">char</span> <span class="var">buffer</span>[IO_BUFFER_SIZE];
+<span class="type">ssize_t</span> <span class="var">bytesRead</span> = <span class="fn">recv</span>(<span class="var">client</span>.<span class="var">fd</span>, <span class="var">buffer</span>, <span class="kw">sizeof</span>(<span class="var">buffer</span>), <span class="num">0</span>);
+<span class="kw">if</span> (<span class="var">bytesRead</span> == <span class="num">0</span> &amp;&amp; <span class="var">client</span>.<span class="var">state</span> == Client::SENDING &amp;&amp; !<span class="var">client</span>.<span class="fn">isDone</span>()) {
+    <span class="var">client</span>.<span class="var">inputClosed</span> = <span class="kw">true</span>;
+    <span class="kw">return</span>;
+}
+<span class="kw">if</span> (<span class="var">bytesRead</span> &lt;= <span class="num">0</span>) {
+    <span class="fn">removeClient</span>(<span class="var">client</span>.<span class="var">fd</span>);
+    <span class="kw">return</span>;
+}
+<span class="kw">if</span> (<span class="var">client</span>.<span class="var">state</span> == Client::SENDING)
+    <span class="kw">return</span>;</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">onHeadersComplete</span>(<span class="type">Client</span> &amp;<span class="param">client</span>, <span class="kw">const</span> <span class="type">char</span> *<span class="param">rest</span>, <span class="type">size_t</span> <span class="param">len</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Os headers chegaram — o que fazer com o corpo</div>
+        <div class="func-text">
+          1. Cria <code>HttpRequest</code> a partir do <code>headerBuffer</code> e escolhe o <code>ServerConfig</code> (<code>getServerForRequest</code>). Requisição inválida → <code>respondError(código da request)</code>.<br>
+          2. <strong>Enquadramento:</strong> <code>Transfer-Encoding</code> presente vale mais que <code>Content-Length</code>; se não for <code>chunked</code> → 501. <code>Content-Length</code> precisa ser só dígitos (até 18) → senão 400.<br>
+          3. Cria <code>HttpResponse</code> e chama <code>response-&gt;begin(...)</code>, que decide cedo o que fazer com o body: <code>BODY_NONE</code> (responde já), <code>BODY_CGI</code>, <code>BODY_UPLOAD</code>, <code>BODY_MEMORY</code> (guarda só os primeiros <code>MEMORY_BODY_LIMIT</code> = 4096 bytes) ou <code>BODY_DISCARD</code>.<br>
+          4. Se é CGI com body: abre <code>/tmp/webserv_req_…</code> com <code>O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC</code> e entrega à <code>files.start(fd, path, false)</code> — o body do CGI vai parar em disco, gravado via poll.<br>
+          5. <code>Expect: 100-continue</code> com body → enfileira <code>HTTP/1.1 100 Continue</code> no <code>sendBuffer</code>.<br>
+          6. Estado → <code>READING_BODY</code>; sem body, já chama <code>bodyComplete()</code>; senão, se sobrou body nos bytes lidos, <code>consumeBody()</code>.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">consumeBody</span>(...) &nbsp; <span class="kw">void</span> WebServ::<span class="name">bodyComplete</span>(...)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Destino de cada pedaço do corpo</div>
+        <div class="func-text"><code>consumeBody()</code> decodifica via <code>client.decodeBody()</code> (400 se <code>BODY_ERROR</code>), confere <code>bodyReceived &gt; getMaxBodySize()</code> (→ 413) e envia o pedaço decodificado conforme <code>bodyAction</code>: <code>BODY_CGI</code> → <code>files.append()</code>; <code>BODY_UPLOAD</code> → <code>response-&gt;feedUpload()</code> (parser multipart, que por sua vez escreve na <code>FileQueue</code>); <code>BODY_MEMORY</code> → <code>bodyHead</code>. Quando o decoder devolve <code>BODY_DONE</code>, <code>bodyComplete()</code> chama <code>files.finish()</code> (CGI) ou <code>response-&gt;endUpload()</code> (upload) e passa o Client para <code>FLUSHING_BODY</code>.</div>
+      </div>
+      <div class="box box-why">
+        Um erro precoce (como 413) responde <em>antes</em> de a requisição inteira ter sido lida. Fechar o socket com dados ainda chegando faria o kernel enviar um RST e o cliente poderia perder a resposta — por isso, depois de uma resposta antecipada, o Client fica lendo e descartando por até 2 s (veja <code>respond()</code> e a seção Timeouts).
       </div>
     </div>
   </div>
@@ -454,18 +712,84 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s8">
   <div class="sec-head">
     <span class="sec-num">08</span>
-    <span class="sec-title">WebServ — o CGI assíncrono: Read e Finish</span>
+    <span class="sec-title">WebServ — progress() e o CGI sem bloqueio</span>
     <span class="sec-file">WebServ.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> WebServ::<span class="name">handleCgiRead</span>(<span class="type">int</span> <span class="param">pipeFd</span>)
+      <span class="kw">void</span> WebServ::<span class="name">progress</span>(<span class="type">Client</span> &amp;<span class="param">client</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Lê a saída do CGI e acumula no arquivo temporário</div>
-        <div class="func-text">Chamada quando poll() indica POLLIN (ou POLLHUP/POLLERR) no pipeOut do CGI. Lê até 64KB: <code>read(pipeFd, buffer, 65536)</code>. Se positivo → <code>write(client->cgiTmpFd, buffer, bytesRead)</code> e incrementa <code>cgiTotalOutput</code>. Se zero ou negativo (EOF ou erro — CGI terminou) → fecha o pipe, remove do mapa e pollfds, chama <code>finishCgi(clientFd)</code>.</div>
+        <div class="func-label">Avança a conexão quando nenhum I/O é necessário</div>
+        <div class="func-text">É chamada depois de cada evento e para os clientes em <code>waitingCgi</code>. Duas transições:<br>
+        • <code>FLUSHING_BODY</code> + <code>files.idle()</code> (corpo todo em disco) → se <code>BODY_CGI</code>, <code>startCgi()</code>; senão <code>response-&gt;finish()</code> + <code>respond()</code>.<br>
+        • <code>CGI_RUNNING</code> + pipe de saída já fechado (<code>cgiPipeClosed</code>) → se o processo ainda não foi coletado, <code>waitpid(cgiPid, &amp;status, WNOHANG)</code>; se coletou, guarda <code>cgiStatus</code> e marca <code>cgiExited</code>. Com o CGI encerrado <em>e</em> a saída já gravada (<code>files.idle()</code>) → <code>finishCgi()</code>.</div>
+      </div>
+      <div class="code-block">
+        <div class="code-file">WebServ.cpp — progress() — coleta não-bloqueante</div>
+        <pre><span class="kw">if</span> (<span class="var">client</span>.<span class="var">state</span> == Client::CGI_RUNNING &amp;&amp; <span class="var">client</span>.<span class="var">cgiPipeClosed</span>) {
+    <span class="kw">if</span> (!<span class="var">client</span>.<span class="var">cgiExited</span>) {
+        <span class="type">int</span> <span class="var">status</span>;
+        <span class="kw">if</span> (<span class="fn">waitpid</span>(<span class="var">client</span>.<span class="var">cgiPid</span>, &amp;<span class="var">status</span>, WNOHANG) == <span class="var">client</span>.<span class="var">cgiPid</span>) {
+            <span class="var">client</span>.<span class="var">cgiExited</span> = <span class="kw">true</span>;
+            <span class="var">client</span>.<span class="var">cgiStatus</span> = <span class="var">status</span>;
+            <span class="var">client</span>.<span class="var">cgiPid</span> = -<span class="num">1</span>;
+        }
+    }
+    <span class="kw">if</span> (<span class="var">client</span>.<span class="var">cgiExited</span> &amp;&amp; <span class="var">client</span>.<span class="var">files</span>.<span class="fn">idle</span>())
+        <span class="fn">finishCgi</span>(<span class="var">client</span>);
+}</pre>
+      </div>
+      <div class="box box-why">
+        <code>WNOHANG</code> faz o <code>waitpid()</code> retornar imediatamente se o filho ainda não saiu. Como a saída do processo <em>não gera evento num fd</em>, o <code>run()</code> encurta o timeout do <code>poll()</code> para 10 ms enquanto houver CGI nesse estado (pipe fechado, processo vivo) e chama <code>progress()</code> para eles a cada volta. Nenhum <code>waitpid()</code> bloqueante no caminho normal.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">startCgi</span>(<span class="type">Client</span> &amp;<span class="param">client</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Prepara o contexto e dispara o processo</div>
+        <div class="func-text">Monta um <code>CgiContext</code> (<code>scriptName</code>, <code>pathInfo</code>, <code>serverName</code>, <code>serverPort</code>, <code>remoteAddr</code>) e uma lista <code>fdsToClose</code> com os sockets de escuta e todos os fds de todos os clientes (<code>collectFds()</code>) — o filho fecha tudo isso antes do <code>execve()</code>, para não herdar conexões de outros clientes. <code>CgiHandler::startCgi()</code> faz <code>pipe</code> + <code>fork</code> + <code>execve</code>: o body da requisição vira o stdin do filho (<code>dup2</code> do arquivo <code>reqTmpPath</code>) e o stdout vai para o pipe; no pai, o lado de leitura do pipe vira não-bloqueante (<code>fcntl(F_SETFL, O_NONBLOCK)</code>). Se <code>proc.valid</code> for falso → 500. Caso contrário: <code>cgiPid</code>, <code>cgiPipe</code>, <code>cgiLastOutput = agora</code> e estado → <code>CGI_RUNNING</code>.</div>
+      </div>
+      <div class="box box-note">
+        O pai nunca escreve no CGI por pipe. O body já está num arquivo, e foi esse arquivo (gravado via <code>FileQueue</code> + <code>poll()</code>) que virou o stdin do filho.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">handleCgiRead</span>(<span class="type">Client</span> &amp;<span class="param">client</span>) &nbsp; <span class="kw">void</span> WebServ::<span class="name">appendCgiOutput</span>(...)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Lê a saída do CGI — cabeçalhos em memória, corpo em disco</div>
+        <div class="func-text"><code>handleCgiRead()</code> faz um <code>read()</code> no pipe (até 256 KB). Positivo → atualiza <code>cgiLastOutput</code> (zera o relógio de inatividade) e chama <code>appendCgiOutput()</code>. Zero ou negativo → fecha o pipe, <code>cgiPipeClosed = true</code>, guarda <code>cgiReadError</code> se foi negativo e chama <code>files.finish()</code> se já havia arquivo de saída.<br><br>
+        <code>appendCgiOutput()</code> separa as duas partes: enquanto <code>cgiHeadersDone</code> é falso acumula em <code>cgiHeaderBuffer</code> e procura o fim do bloco com <code>CgiHandler::findHeaderEnd()</code> (mais de <code>MAX_HEADER_SIZE * 4</code> sem achar → exceção). Depois, o que vier é o corpo: na primeira vez cria <code>/tmp/webserv_cgi_…</code> (<code>O_CLOEXEC</code>), registra na <code>FileQueue</code> e <code>files.append()</code>; <code>cgiBodySize</code> soma os bytes.</div>
+      </div>
+      <div class="box box-why">
+        Quando a <code>FileQueue</code> fica cheia (<code>full()</code>), o <code>buildPollSet()</code> deixa de registrar o <code>POLLIN</code> do pipe. O CGI bloqueia no seu próprio <code>write()</code> até o disco alcançar — a saída nunca estoura a memória do servidor.
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">finishCgi</span>(<span class="type">Client</span> &amp;<span class="param">client</span>) &nbsp; <span class="kw">void</span> WebServ::<span class="name">stopCgi</span>(<span class="type">Client</span> &amp;<span class="param">client</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Resultado do CGI → código de status</div>
+        <div class="func-text">
+          <code>finishCgi()</code> — <strong>500</strong> se o processo terminou por sinal ou com código de saída diferente de 0 (<code>WIFSIGNALED</code> / <code>WEXITSTATUS</code>) ou se houve erro de leitura; <strong>502</strong> se a saída não tem bloco de headers válido (<code>!cgiHeadersDone</code> ou <code>CgiHandler::applyHeaders()</code> falha); caso contrário monta um novo <code>HttpResponse</code> com os headers do CGI e, se houver corpo, <code>setFileBody(cgiTmpPath, cgiBodySize)</code>, e chama <code>respond()</code>.<br>
+          <code>stopCgi()</code> — se <code>cgiPid &gt; 0</code>: <code>kill(SIGKILL)</code> + <code>waitpid(pid, NULL, 0)</code> (aqui bloqueante é seguro: o processo acabou de receber SIGKILL); fecha o pipe se aberto. Chamada no timeout (504), em erro de escrita de arquivo (500) e em <code>removeClient()</code>.
+        </div>
       </div>
     </div>
   </div>
@@ -475,12 +799,40 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s9">
   <div class="sec-head">
     <span class="sec-num">09</span>
-    <span class="sec-title">WebServ — handleClientWrite() e removeClient()</span>
+    <span class="sec-title">WebServ — resposta, envio e removeClient()</span>
     <span class="sec-file">WebServ.cpp</span>
   </div>
 
   <div class="func">
     <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">respond</span>(<span class="type">Client</span> &amp;<span class="param">client</span>) &nbsp; <span class="kw">void</span> WebServ::<span class="name">respondError</span>(<span class="type">Client</span> &amp;<span class="param">client</span>, <span class="type">int</span> <span class="param">code</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Entrega a resposta ao Client</div>
+        <div class="func-text">
+          <code>respond()</code> — se a resposta é de arquivo (<code>getIsFileResponse()</code>), abre o arquivo com <code>O_RDONLY | O_CLOEXEC</code> em <code>responseFd</code> e define <code>responseRemaining</code> (falha → resposta 500 em memória). Depois: <code>inputClosed = !requestPending()</code> (se parte da requisição ainda pode chegar, continua lendo e descartando), estado → <code>SENDING</code>, <code>queueResponse(res.buildResponseString())</code> (só o bloco de headers + corpo em memória) e <code>responseReady = true</code>.<br>
+          <code>respondError(code)</code> — aborta a <code>FileQueue</code>, fecha um <code>responseFd</code> eventualmente aberto, garante que existe <code>server</code> e <code>response</code>, chama <code>response-&gt;setErrorResponse(code, server)</code> (as páginas de erro vêm do conteúdo pré-carregado na configuração) e então <code>respond()</code>.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">handleClientWrite</span>(<span class="type">Client</span> &amp;<span class="param">client</span>) &nbsp; <span class="kw">void</span> WebServ::<span class="name">handleFileRead</span>(<span class="type">Client</span> &amp;<span class="param">client</span>)
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Enviar em pedaços, ler o arquivo sob demanda</div>
+        <div class="func-text">
+          <code>handleClientWrite()</code> — um único <code>send()</code> do que estiver pendente em <code>sendBuffer</code>. Retorno <code>&lt;= 0</code> → <code>removeClient()</code>. Senão avança <code>sendOffset</code>, atualiza <code>lastActivity</code> e, se <code>isDone() &amp;&amp; inputClosed</code>, remove o cliente.<br>
+          <code>handleFileRead()</code> — chamada no <code>POLLIN</code> do <code>responseFd</code> (só registrado quando o <code>sendBuffer</code> está vazio): um <code>read()</code> de até 256 KB (limitado a <code>responseRemaining</code>), enfileira o pedaço com <code>queueResponse()</code>, desconta <code>responseRemaining</code> e fecha o fd quando chega a zero. Retorno <code>&lt;= 0</code> antes do fim → <code>removeClient()</code>.
+        </div>
+      </div>
+      <div class="box box-why">
+        Um arquivo grande nunca é carregado inteiro em memória: lê-se um pedaço, envia-se, e só então lê-se o próximo. Como o <code>read()</code> do arquivo também espera o <code>poll()</code>, ele segue a mesma regra que sockets e pipes.
+      </div>
     </div>
   </div>
 
@@ -491,40 +843,38 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
     <div class="func-body">
       <div class="func-section">
         <div class="func-label">Limpeza completa e garantida</div>
-        <div class="func-text">É o único ponto de saída para um cliente — não importa o motivo (resposta enviada, erro, desconexão, timeout). Realiza em ordem:<br>
-        <strong>1.</strong> Encontra o Client no map (guarda com find para evitar acesso duplo).<br>
-        <strong>2.</strong> Se cgiPipeIn >= 0: remove do cgiPipeToClient e pollfds.<br>
-        <strong>3.</strong> Se cgiPipeOut >= 0: idem.<br>
-        <strong>4.</strong> Se cgiPid > 0: <code>kill(SIGKILL)</code> + <code>waitpid(0)</code> bloqueante — garante que o processo filho não fica zombie.<br>
-        <strong>5.</strong> <code>delete client</code> — destrói o objeto (destrutor fecha fds, deleta tmp).<br>
-        <strong>6.</strong> <code>clients.erase(it)</code> — remove do map.<br>
-        <strong>7.</strong> <code>removePollFd(clientFd)</code> — remove do array.<br>
-        <strong>8.</strong> <code>close(clientFd)</code> — fecha o socket TCP.
+        <div class="func-text">É o único ponto de saída de um cliente — não importa o motivo (resposta enviada, erro, desconexão, timeout). Em ordem:<br>
+        <strong>1.</strong> <code>clients.find(clientFd)</code> — se não existe, retorna (protege contra chamada dupla).<br>
+        <strong>2.</strong> <code>stopCgi()</code> — mata o CGI e fecha o pipe, se houver.<br>
+        <strong>3.</strong> <code>delete it-&gt;second</code> — o destrutor fecha arquivos, apaga temporários e libera request/response.<br>
+        <strong>4.</strong> <code>clients.erase(it)</code>.<br>
+        <strong>5.</strong> <code>close(clientFd)</code> — fecha o socket por último.
         </div>
       </div>
-      <div class="box box-warn">
-        A ordem importa: <code>delete client</code> antes de <code>clients.erase()</code> e <code>close(clientFd)</code>. O destrutor usa atributos do Client (cgiPipeIn etc.) — deve rodar enquanto o objeto ainda existe. O <code>clients.erase(it)</code> invalida o iterador mas o fd ainda está aberto — <code>close(clientFd)</code> fecha o socket por último. Se feito fora de ordem: UB ou fd leak.
+      <div class="code-block">
+        <div class="code-file">WebServ.cpp — removeClient()</div>
+        <pre><span class="type">std::map</span>&lt;<span class="type">int</span>, Client *&gt;::<span class="type">iterator</span> <span class="var">it</span> = <span class="var">clients</span>.<span class="fn">find</span>(<span class="var">clientFd</span>);
+<span class="kw">if</span> (<span class="var">it</span> == <span class="var">clients</span>.<span class="fn">end</span>())
+    <span class="kw">return</span>;
+<span class="fn">stopCgi</span>(*<span class="var">it</span>-&gt;<span class="var">second</span>);
+<span class="kw">delete</span> <span class="var">it</span>-&gt;<span class="var">second</span>;
+<span class="var">clients</span>.<span class="fn">erase</span>(<span class="var">it</span>);
+<span class="fn">close</span>(<span class="var">clientFd</span>);</pre>
       </div>
-      <div class="box box-note">
-        <strong>waitpid() bloqueante nos três pontos de coleta de CGI:</strong> no timeout (<code>run()</code>), em <code>finishCgi()</code> e em <code>removeClient()</code>, todos usam <code>waitpid(pid, &status, 0)</code> sem <code>WNOHANG</code>. Funciona sem travar o loop porque cada chamada acontece num momento em que o processo já está terminando: no timeout, imediatamente após o <code>kill(SIGKILL)</code>; em <code>finishCgi()</code>, depois que o pipe de saída já sinalizou EOF/erro; em <code>removeClient()</code>, também depois de um <code>kill(SIGKILL)</code>. Em qualquer um desses três casos a espera é resolvida pelo kernel quase instantaneamente.
+      <div class="box box-warn">
+        A ordem importa: <code>stopCgi()</code> usa <code>cgiPid</code> e <code>cgiPipe</code> do Client, então roda antes do <code>delete</code>. O <code>close(clientFd)</code> fica por último, depois de todos os usos do objeto. Como o conjunto do <code>poll()</code> é reconstruído a cada volta, não é preciso remover o fd de nenhuma lista.
       </div>
     </div>
   </div>
 
   <div class="func">
     <div class="func-sig">
-      <span class="kw">void</span> WebServ::<span class="name">setPollEvent</span> &nbsp;&nbsp; <span class="kw">void</span> WebServ::<span class="name">addPollFd</span> &nbsp;&nbsp; <span class="kw">void</span> WebServ::<span class="name">removePollFd</span>
+      <span class="kw">void</span> WebServ::<span class="name">handleFailure</span>(<span class="kw">const</span> <span class="type">Slot</span> &amp;<span class="param">slot</span>)
     </div>
     <div class="func-body">
       <div class="func-section">
-        <div class="func-label">Gestão do array pollfds</div>
-        <div class="func-text"><code>addPollFd(fd, events)</code> — cria um <code>struct pollfd</code>, seta fd/events/revents=0, faz <code>push_back</code>.<br>
-        <code>removePollFd(fd)</code> — busca por fd, chama <code>pollfds.erase(it)</code>. O erase em vector é O(n) e realoca — mas o número de fds simultâneos é pequeno (< 1000) então não é problema.<br>
-        <code>setPollEvent(fd, event)</code> — busca o fd e substitui o campo <code>events</code>. Usado para mudar entre POLLIN e POLLOUT para o mesmo fd — ex: quando a requisição chegou e precisamos enviar a resposta.
-        </div>
-      </div>
-      <div class="box box-syntax">
-        <code>struct pollfd</code> tem 3 campos: <code>fd</code> (o file descriptor), <code>events</code> (o que queremos monitorar — OR de POLLIN, POLLOUT, etc.), <code>revents</code> (o que aconteceu — preenchido pelo kernel após poll() retornar). Sempre zeramos revents na criação — é responsabilidade do kernel sobrescrever após poll().
+        <div class="func-label">Exceção num cliente não derruba o servidor</div>
+        <div class="func-text">Chamada pelo <code>catch</code> do <code>run()</code>. Se nada foi enviado ainda (<code>state != SENDING</code> e sem bytes pendentes): <code>stopCgi()</code> + <code>respondError(500)</code>. Se já estava respondendo, ou se até o 500 falhar, remove o cliente.</div>
       </div>
     </div>
   </div>
@@ -534,64 +884,144 @@ table.detail td:first-child { font-family: var(--mono); font-size: .75rem; color
 <div class="section" id="s10">
   <div class="sec-head">
     <span class="sec-num">10</span>
-    <span class="sec-title">Mapa completo de atributos e mapas do WebServ</span>
+    <span class="sec-title">Timeouts — checkTimeouts()</span>
+    <span class="sec-file">WebServ.cpp</span>
+  </div>
+
+  <div class="func">
+    <div class="func-sig">
+      <span class="kw">void</span> WebServ::<span class="name">checkTimeouts</span>()
+    </div>
+    <div class="func-body">
+      <div class="func-section">
+        <div class="func-label">Uma passada por segundo sobre todos os clientes</div>
+        <div class="func-text">O <code>run()</code> só chama <code>checkTimeouts()</code> quando o segundo de <code>getCurrentTime()</code> mudou. Para cada cliente, de acordo com o estado:</div>
+      </div>
+      <table class="detail">
+        <thead><tr><th>Situação</th><th>Regra</th><th>Resultado</th></tr></thead>
+        <tbody>
+          <tr><td>CGI_RUNNING</td><td><code>now - cgiLastOutput &gt; Client::CGI_TIMEOUT</code> (30 s)</td><td><code>stopCgi()</code> (SIGKILL) + <code>respondError(504)</code></td></tr>
+          <tr><td>FLUSHING_BODY</td><td>ignorado (aguardando o disco)</td><td>—</td></tr>
+          <tr><td>SENDING e <code>isDone()</code> (lingering)</td><td>ocioso por mais de <code>LINGER_TIMEOUT</code> (2 s)</td><td>remove o cliente</td></tr>
+          <tr><td>ocioso &gt; <code>client_timeout</code> do server</td><td>em <code>SENDING</code>, ou já tinha tomado 408, ou <code>READING_HEADERS</code> sem nenhum byte recebido</td><td>remove o cliente (conexão ociosa / resposta travada)</td></tr>
+          <tr><td>ocioso &gt; <code>client_timeout</code> do server</td><td>requisição parcial (headers ou body incompletos)</td><td><code>timedOut = true</code> + <code>respondError(408)</code></td></tr>
+        </tbody>
+      </table>
+      <div class="box box-why">
+        <strong>O timeout do CGI é por inatividade, não tempo total.</strong> <code>cgiLastOutput</code> é renovado a cada <code>read()</code> bem-sucedido no pipe, então um CGI que produz saída continuamente pode demorar; um que fica 30 s sem escrever nada — inclusive se fechou a saída e não sai — é morto e responde 504. Um timeout por tempo total quebrava testes sob carga.
+      </div>
+      <div class="box box-why">
+        <strong>Lingering de 2 s.</strong> Quando a resposta sai antes de a requisição terminar (por exemplo 413 com um upload enorme ainda chegando), fechar o socket imediatamente faria o TCP enviar RST e o cliente poderia nem ver a resposta. Por isso o cliente fica em <code>SENDING</code> lendo e descartando; depois de enviada a resposta, espera até 2 s de ociosidade e só então é removido.
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════ -->
+<div class="section" id="s11">
+  <div class="sec-head">
+    <span class="sec-num">11</span>
+    <span class="sec-title">Mapa completo de atributos e fluxo</span>
   </div>
 
   <table class="detail">
     <thead><tr><th>Atributo WebServ</th><th>Tipo</th><th>O que guarda</th><th>Quem modifica</th></tr></thead>
     <tbody>
-      <tr><td>pollfds</td><td>vector&lt;pollfd&gt;</td><td>Todos os fds monitorados: sockets de listen + sockets de clientes + pipes de CGI</td><td>addPollFd / removePollFd / setPollEvent</td></tr>
-      <tr><td>serverSockets</td><td>map&lt;int,int&gt;</td><td>listenFd → porta. Identifica fds de listen vs clientes no loop</td><td>setupServers()</td></tr>
+      <tr><td>serverSockets</td><td>map&lt;int,ListenAddress&gt;</td><td>listenFd → host/porta/addr. Identifica os sockets de escuta</td><td>setupServers()</td></tr>
       <tr><td>clients</td><td>map&lt;int,Client*&gt;</td><td>clientFd → objeto Client. Dono dos ponteiros</td><td>acceptNewConnection / removeClient</td></tr>
-      <tr><td>cgiPipeToClient</td><td>map&lt;int,int&gt;</td><td>pipeFd → clientFd. Liga pipe de CGI ao cliente dono</td><td>handleClientRead / handleCgiRead</td></tr>
-      <tr><td>sessions</td><td>map&lt;string,map&lt;string,string&gt;&gt;</td><td>sessionId → {chave: valor}. Sessões do bônus. Passado por ref ao generateResponse</td><td>HttpResponse::generateResponse (via setSessionData)</td></tr>
-      <tr><td>isRunning</td><td>static bool</td><td>Flag de shutdown. false = loop para</td><td>signalHandler(SIGINT)</td></tr>
-      <tr><td>config</td><td>Config&amp;</td><td>Referência à Config do main. Lida em setupServers e getServerForRequest</td><td>nunca modificado</td></tr>
+      <tr><td>sessions</td><td>SessionMap</td><td>sessionId → {chave: valor}. Sessões do bônus; passada por referência à HttpResponse</td><td>HttpResponse</td></tr>
+      <tr><td>nextClientId</td><td>unsigned long</td><td>contador que gera o <code>id</code> de cada Client</td><td>acceptNewConnection</td></tr>
+      <tr><td>isRunning</td><td>static volatile sig_atomic_t</td><td>Flag de shutdown. 0 = loop para</td><td>signalHandler (SIGINT/SIGTERM)</td></tr>
+      <tr><td>config</td><td>Config&amp;</td><td>Referência à Config do main</td><td>nunca modificado</td></tr>
+      <tr><td>IO_BUFFER_SIZE / LINGER_TIMEOUT</td><td>static const</td><td>256 KB de buffer de I/O; 2 s de lingering</td><td>constantes</td></tr>
     </tbody>
   </table>
 
   <table class="detail" style="margin-top:1.2rem">
     <thead><tr><th>Atributo Client — CGI</th><th>Tipo</th><th>Ciclo de vida</th></tr></thead>
     <tbody>
-      <tr><td>cgiRunning</td><td>bool</td><td>false → true em handleClientRead. false em finishCgi ou removeClient</td></tr>
-      <tr><td>cgiPid</td><td>pid_t</td><td>-1 → pid real em handleClientRead. -1 em finishCgi após waitpid</td></tr>
-      <tr><td>cgiPipeOut</td><td>int</td><td>-1 → fd em handleClientRead. -1 após close em handleCgiRead</td></tr>
-      <tr><td>cgiTmpFd</td><td>int</td><td>-1 → fd aberto em startCgi. passado para finishCgi, fechado lá</td></tr>
-      <tr><td>cgiTmpPath</td><td>char[64]</td><td>vazio → path preenchido em startCgi. std::remove() no destrutor</td></tr>
-      <tr><td>cgiTotalOutput</td><td>size_t</td><td>0 → incrementa em handleCgiRead. total bytes no tmpFile</td></tr>
-      <tr><td>cgiStartTime</td><td>time_t</td><td>0 → time(NULL) em handleClientRead. verificado por isCgiTimedOut()</td></tr>
+      <tr><td>cgiPid</td><td>pid_t</td><td>-1 → pid real em startCgi. -1 após waitpid (progress ou stopCgi)</td></tr>
+      <tr><td>cgiPipe</td><td>int</td><td>-1 → fd de leitura em startCgi. -1 após close (handleCgiRead / stopCgi)</td></tr>
+      <tr><td>cgiLastOutput</td><td>time_t</td><td>hora de início do CGI; renovado a cada read() com dados. Base do timeout de 30 s</td></tr>
+      <tr><td>cgiPipeClosed / cgiExited</td><td>bool</td><td>o pipe de saída fechou / o processo foi coletado (<code>waitpid</code>)</td></tr>
+      <tr><td>cgiStatus / cgiReadError</td><td>int / bool</td><td>status do waitpid; erro de leitura no pipe — decidem o 500 em finishCgi</td></tr>
+      <tr><td>cgiHeadersDone / cgiHeaderBuffer</td><td>bool / string</td><td>bloco de headers da saída do CGI, mantido em memória até a linha em branco</td></tr>
+      <tr><td>cgiTmpPath / cgiBodySize</td><td>string / size_t</td><td>arquivo temporário com o corpo da saída e seu tamanho. Removido no destrutor</td></tr>
+      <tr><td>reqTmpPath</td><td>string</td><td>arquivo temporário com o body da requisição (stdin do CGI). Removido no destrutor</td></tr>
+    </tbody>
+  </table>
+
+  <table class="detail" style="margin-top:1.2rem">
+    <thead><tr><th>Atributo Client — conexão</th><th>Tipo</th><th>Para que serve</th></tr></thead>
+    <tbody>
+      <tr><td>state / lastActivity</td><td>State / time_t</td><td>posição na máquina de estados / última atividade (base dos timeouts)</td></tr>
+      <tr><td>inputClosed / timedOut</td><td>bool</td><td>não ler mais do socket / já recebeu 408</td></tr>
+      <tr><td>headerBuffer / request / server / response</td><td>string / ponteiros</td><td>bytes dos headers; request, ServerConfig escolhido e resposta em construção</td></tr>
+      <tr><td>contentLength / chunked / framingKnown / bodyReceived</td><td>—</td><td>enquadramento do body e quanto já foi recebido</td></tr>
+      <tr><td>bodyAction / bodyHead / uploadFailed</td><td>—</td><td>destino do body; primeiros bytes para <code>BODY_MEMORY</code>; falha no upload</td></tr>
+      <tr><td>files</td><td>FileQueue</td><td>escritas pendentes em arquivos</td></tr>
+      <tr><td>sendBuffer / sendOffset / responseFd / responseRemaining / responseReady</td><td>—</td><td>fila de envio e arquivo de resposta lido sob demanda</td></tr>
     </tbody>
   </table>
 
   <div class="func" style="margin-top:1.4rem">
-    <div class="func-sig"><span class="name">Fluxo completo — do accept() ao close() — conexão com arquivo estático</span></div>
+    <div class="func-sig"><span class="name">Fluxo completo — do accept() ao close() — arquivo estático</span></div>
     <div class="func-body">
       <div class="chain">
         <span class="ch blue">poll() POLLIN no listenFd</span>
         <span class="arr">→</span>
         <span class="ch">acceptNewConnection()</span>
         <span class="arr">→</span>
-        <span class="ch green">new Client(clientFd, serverFd) + addPollFd(POLLIN)</span>
+        <span class="ch green">new Client (READING_HEADERS)</span>
         <span class="arr">→</span>
         <span class="ch blue">poll() POLLIN no clientFd</span>
         <span class="arr">→</span>
         <span class="ch">handleClientRead() → recv()</span>
         <span class="arr">→</span>
-        <span class="ch">appendRequest() → isRequestComplete()</span>
+        <span class="ch">onHeadersComplete()</span>
         <span class="arr">→</span>
-        <span class="ch purple">new HttpRequest → generateResponse()</span>
+        <span class="ch purple">response-&gt;begin() → BODY_NONE</span>
         <span class="arr">→</span>
-        <span class="ch">isFileResponse=true → setFileResponse(header, path, size)</span>
-        <span class="arr">→</span>
-        <span class="ch yellow">setPollEvent(clientFd, POLLOUT)</span>
+        <span class="ch">respond() → open(arquivo) + estado SENDING</span>
         <span class="arr">→</span>
         <span class="ch blue">poll() POLLOUT no clientFd</span>
         <span class="arr">→</span>
-        <span class="ch">handleClientWrite() → getResponseData() → send() × N</span>
+        <span class="ch">handleClientWrite() → send()</span>
         <span class="arr">→</span>
-        <span class="ch">isResponseComplete() = true</span>
+        <span class="ch blue">poll() POLLIN no responseFd</span>
+        <span class="arr">→</span>
+        <span class="ch">handleFileRead() → read() × N</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">isDone() &amp;&amp; inputClosed</span>
         <span class="arr">→</span>
         <span class="ch red">removeClient() → delete Client → close(fd)</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="func" style="margin-top:1.4rem">
+    <div class="func-sig"><span class="name">Fluxo completo — POST com CGI</span></div>
+    <div class="func-body">
+      <div class="chain">
+        <span class="ch">onHeadersComplete() → BODY_CGI, abre reqTmpPath</span>
+        <span class="arr">→</span>
+        <span class="ch blue">READING_BODY: recv() → decodeBody() → files.append()</span>
+        <span class="arr">→</span>
+        <span class="ch blue">poll() POLLOUT no arquivo → handleFileWrite()</span>
+        <span class="arr">→</span>
+        <span class="ch yellow">FLUSHING_BODY → files.idle()</span>
+        <span class="arr">→</span>
+        <span class="ch purple">progress() → startCgi() → CGI_RUNNING</span>
+        <span class="arr">→</span>
+        <span class="ch blue">poll() POLLIN no cgiPipe → handleCgiRead()</span>
+        <span class="arr">→</span>
+        <span class="ch">saída → headers em memória, corpo na FileQueue (cgiTmpPath)</span>
+        <span class="arr">→</span>
+        <span class="ch">EOF no pipe + waitpid(WNOHANG)</span>
+        <span class="arr">→</span>
+        <span class="ch green">finishCgi() → respond() → SENDING</span>
+        <span class="arr">→</span>
+        <span class="ch red">removeClient()</span>
       </div>
     </div>
   </div>

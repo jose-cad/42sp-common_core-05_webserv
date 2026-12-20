@@ -5,8 +5,8 @@
 # include <netinet/in.h>
 # include <fcntl.h>
 # include <unistd.h>
-# include <sys/time.h>
 # include <ctime>
+# include <stdint.h>
 
 class SocketUtils {
 private:
@@ -16,7 +16,7 @@ private:
 	~SocketUtils();
 
 public:
-	static int createListeningSocket(int port);
+	static int createListeningSocket(uint32_t addr, int port);
 	static void setNonBlocking(int fd);
 	static time_t getCurrentTime();
 };

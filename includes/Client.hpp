@@ -2,83 +2,94 @@
 # define CLIENT_HPP
 
 # include "SocketUtils.hpp"
+# include "FileQueue.hpp"
+# include "HttpResponse.hpp"
 # include <string>
+# include <vector>
 # include <sys/types.h>
-# include <time.h>
+# include <ctime>
 
+class HttpRequest;
+class ServerConfig;
+
+// One connection. The WebServ drives it through the states below; every read or write on
+// its socket, its files and its CGI pipe happens in WebServ after poll().
 class Client {
 public:
-	bool sending100Continue;
-	bool cgiRunning;
-	pid_t cgiPid;
-	int cgiPipeOut;
-	int cgiTmpFd;
-	char cgiTmpPath[64];
-	size_t cgiTotalOutput;
-	time_t cgiStartTime;
+	enum State {
+		READING_HEADERS,
+		READING_BODY,
+		FLUSHING_BODY,
+		CGI_RUNNING,
+		SENDING
+	};
+	enum BodyStatus { BODY_PARTIAL, BODY_DONE, BODY_ERROR };
+
+	static const size_t MAX_HEADER_SIZE = 16384;
 	static const time_t CGI_TIMEOUT = 30;
 
-	Client(int fd, int serverFd);
+	Client(int fd, int serverFd, unsigned long id, const std::string &remoteAddr);
 	~Client();
 
-	void appendRequest(const char *buffer, ssize_t bytes);
-	const std::string &getRequestBuffer() const;
-	void clearRequestBuffer();
-	
-	int getReqTmpFd() const;
-	const char *getReqTmpPath() const;
-	size_t getReqBodyWritten() const;
-
-	void setResponse(const std::string &response);
-	void setFileResponse(const std::string &header, const std::string &filePath, size_t fileSize, size_t fileStartOffset = 0, bool deleteFile = false);
-
-	size_t getResponseRemaining() const;
-	void advanceResponseOffset(ssize_t bytes);
-	ssize_t getResponseData(char *buf, size_t maxLen);
-
-	bool isRequestComplete();
-	bool isRequestTooLarge(size_t maxBodySize) const;
-
-	bool isHeadersParsed() const;
-	bool getNeeds100Continue() const;
-	bool getHasSent100Continue() const;
-	void setHasSent100Continue(bool status);
-
-	bool isResponseComplete() const;
-	bool isCgiTimedOut() const;
-	int getServerFd() const;
-
-private:
 	int fd;
 	int serverFd;
-	std::string requestBuffer;
-	std::string responseBuffer;
-	std::string responseFilePath;
-	size_t responseFileSize;
-	int responseFileFd;
-	size_t responseFileStartOffset;
-	size_t responseSendOffset;
-	size_t responseHeaderSize;
-	size_t cacheOffset;
-	bool requestComplete;
-	bool responseComplete;
-	bool fileBasedResponse;
-	bool deleteFileOnClose;
-	bool headersParsed;
-	size_t headerEnd;
+	unsigned long id;
+	std::string remoteAddr;
+	State state;
+	time_t lastActivity;
+	bool timedOut;
+	bool inputClosed;
+
+	std::string headerBuffer;
+	HttpRequest *request;
+	const ServerConfig *server;
+	HttpResponse *response;
+	HttpResponse::BodyAction bodyAction;
+
 	size_t contentLength;
-	bool isChunked;
-	bool needs100Continue;
-	bool hasSent100Continue;
+	bool chunked;
+	bool framingKnown;
+	size_t bodyReceived;
+	std::string bodyHead;
+	bool uploadFailed;
+	FileQueue files;
+	std::string reqTmpPath;
 
-	int reqTmpFd;
-	char reqTmpPath[64];
-	size_t reqBodyWritten;
-	std::string chunkBuf;
+	pid_t cgiPid;
+	int cgiPipe;
+	time_t cgiLastOutput;
+	bool cgiPipeClosed;
+	bool cgiExited;
+	int cgiStatus;
+	bool cgiReadError;
+	bool cgiHeadersDone;
+	std::string cgiHeaderBuffer;
+	std::string cgiTmpPath;
+	size_t cgiBodySize;
+
+	std::string sendBuffer;
+	size_t sendOffset;
+	int responseFd;
+	size_t responseRemaining;
+	bool responseReady;
+
+	BodyStatus decodeBody(const char *data, size_t len, std::string &out);
+	bool hasPendingSend() const;
+	bool needsFileRead() const;
+	bool isDone() const;
+	bool requestPending() const;
+	void queueResponse(const std::string &data);
+	void collectFds(std::vector<int> &fds) const;
+	static std::string makeTempPath(const std::string &prefix);
+
+private:
+	enum ChunkState { CHUNK_SIZE, CHUNK_DATA, CHUNK_DATA_END, CHUNK_TRAILER, CHUNK_DONE };
+
+	ChunkState chunkState;
 	size_t chunkRemaining;
-	bool chunkReadingSize;
+	std::string chunkLine;
 
-	void processChunkedBody(const char *data, size_t len);
+	BodyStatus decodeChunked(const char *data, size_t len, std::string &out);
 
 	Client(const Client &other);
 	Client &operator=(const Client &other);

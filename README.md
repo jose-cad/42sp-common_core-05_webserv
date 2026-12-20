@@ -23,8 +23,8 @@ Construído inteiramente do zero, o Webserv ajuda a responder a pergunta fundame
 
 ## Funcionalidades Principais
 
-✅ **I/O Não-Bloqueante** - Uma única chamada `poll()` gerencia todos os descritores de arquivo  
-✅ **Suporte Multi-Servidor** - Ouve em múltiplas portas simultaneamente  
+✅ **I/O Não-Bloqueante** - Uma única chamada `poll()` gerencia todos os descritores (sockets, pipes do CGI e arquivos)  
+✅ **Suporte Multi-Servidor** - Vários `listen` (porta ou `interface:porta`) e virtual hosts por `server_name`  
 ✅ **Configuração Flexível** - Formato de arquivo `.conf` similar ao NGINX  
 ✅ **Métodos HTTP** - GET, POST, DELETE com restrições por localização  
 ✅ **Execução CGI** - Executa scripts com variáveis de ambiente corretas  
@@ -32,14 +32,16 @@ Construído inteiramente do zero, o Webserv ajuda a responder a pergunta fundame
 ✅ **Upload de Arquivos** - Envio de arquivos de cliente com armazenamento configurável  
 ✅ **Cookies & Sessões** - Bônus: Suporte a gerenciamento de sessão e cookies  
 ✅ **Listagem de Diretório** - Autoindex de diretório configurável  
-✅ **Redirecionamento de Requisição** - Redirecionamentos HTTP 301/302  
+✅ **Redirecionamento de Requisição** - Redirecionamentos HTTP 301/302/303/307/308  
+✅ **Vários tipos de CGI** - Python (`.py`) e shell (`.sh`) na mesma rota  
+✅ **Timeouts** - Conexão ociosa (`client_timeout`, 408 para requisição incompleta) e CGI travado (30 s sem produzir saída → 504)  
 
 ---
 
 ## Requisitos
 
 - **Compilador C++**: g++ ou clang++ com suporte C++98
-- **SO**: Linux ou macOS
+- **SO**: Linux (usa `SOCK_CLOEXEC` e `O_CLOEXEC`)
 - **Ferramenta de Build**: GNU Make
 - **Bibliotecas**: Apenas bibliotecas padrão C/C++ (sem dependências externas)
 
@@ -56,9 +58,8 @@ Construído inteiramente do zero, o Webserv ajuda a responder a pergunta fundame
 ### Compilando o Servidor
 
 ```bash
-cd webserv
-make clean
-make
+make        # compila
+make re     # recompila do zero
 ```
 
 Isso gera o executável `webserv`.
@@ -68,7 +69,9 @@ Isso gera o executável `webserv`.
 ```
 .
 ├── Makefile                 # Configuração de build
-├── webserv.conf             # Arquivo de configuração do servidor
+├── webserv.conf             # Configuração principal (demonstração + tester da 42)
+├── conf/                    # Configs pequenos, um por item da avaliação
+├── tests/                   # Testes de integração (run_tests.py)
 ├── README.md                # Este arquivo
 │
 ├── includes/                # Arquivos de cabeçalho
@@ -77,6 +80,8 @@ Isso gera o executável `webserv`.
 │   ├── HttpRequest.hpp     # Parser de requisição HTTP
 │   ├── HttpResponse.hpp    # Gerador de resposta HTTP
 │   ├── CgiHandler.hpp      # Execução de script CGI
+│   ├── Multipart.hpp       # Parser incremental de multipart/form-data
+│   ├── FileQueue.hpp       # Escritas em arquivo feitas via poll()
 │   ├── Config.hpp          # Parser de arquivo de configuração
 │   ├── ServerConfig.hpp    # Configurações por servidor
 │   ├── LocationConfig.hpp  # Configurações por rota
@@ -87,11 +92,13 @@ Isso gera o executável `webserv`.
 │   ├── server/
 │   │   ├── WebServ.cpp     # Event loop & multiplexer
 │   │   ├── Client.cpp      # Gerenciamento de cliente
+│   │   ├── FileQueue.cpp   # Fila de escrita em arquivos
 │   │   └── SocketUtils.cpp # Operações de socket
 │   ├── http/
 │   │   ├── HttpRequest.cpp  # Parsing de requisição
 │   │   ├── HttpResponse.cpp # Geração de resposta
-│   │   └── CgiHandler.cpp   # Fork & execução CGI
+│   │   ├── CgiHandler.cpp   # Fork & execução CGI
+│   │   └── Multipart.cpp    # Upload multipart em fluxo
 │   └── config/
 │       ├── Config.cpp       # Parser de configuração principal
 │       ├── ServerConfig.cpp # Parsing de bloco server
@@ -100,9 +107,11 @@ Isso gera o executável `webserv`.
 ├── www/                     # Diretório raiz web
 │   ├── index.html          # Página de índice padrão
 │   ├── 404.html            # Página de erro não encontrado
+│   ├── errors/             # Páginas de erro usadas por conf/limits.conf
 │   ├── cgi-bin/            # Scripts CGI
 │   │   ├── hello.py        # Script Python de demonstração
-│   │   ├── session.py      # Demonstração de sessão/cookie
+│   │   ├── hello.sh        # Script shell de demonstração
+│   │   ├── session.py      # Demonstração de cookie via CGI (contador no próprio cookie)
 │   │   └── error_script.py # Teste de tratamento de erro
 │   └── uploads/            # Diretório de upload de arquivo
 │
@@ -120,15 +129,17 @@ Isso gera o executável `webserv`.
 ### Executando o Servidor
 
 ```bash
-./webserv webserv.conf
+./webserv webserv.conf   # ou só ./webserv, que carrega webserv.conf
 ```
 
 O servidor iniciará e exibirá:
 ```
-Server listening on port 8080
-Server listening on port 8081
+Server listening on 0.0.0.0:8080
+Server listening on 0.0.0.0:8081
 WebServ is running...
 ```
+
+Sem argumento, o programa carrega `webserv.conf` do diretório atual. Com mais de um argumento, mostra o uso e sai com código 1. Se o config for inválido ou alguma porta não puder ser aberta, o servidor não sobe (mensagem `Fatal Error: ...` e código 1).
 
 Pressione `Ctrl+C` para encerrar graciosamente.
 
@@ -138,53 +149,84 @@ O arquivo de configuração define o comportamento do servidor usando sintaxe si
 
 ```nginx
 server {
-    listen 8080;
+    listen 8080;                      # ou 127.0.0.1:8080; pode repetir
     server_name localhost;
-    
-    root ./www;
+    root www;
     index index.html;
-    
     error_page 404 /404.html;
-    
-    client_max_body_size 1000000;
-    
+    client_max_body_size 1M;
+    client_timeout 60;
+
     location / {
-        allow_methods GET POST DELETE;
+        allow_methods GET;
+        autoindex on;
     }
-    
+
     location /cgi-bin/ {
         allow_methods GET POST;
+        root www/cgi-bin;
         cgi_ext .py;
         cgi_path /usr/bin/python3;
+        cgi .sh /bin/sh;
     }
-    
+
     location /google {
         return 302 https://www.google.com;
     }
-    
+
     location /uploads/ {
-        allow_methods POST;
-        upload_store ./www/uploads/;
+        allow_methods GET POST DELETE;
+        root www/uploads;
+        upload_store www/uploads;
     }
 }
 ```
 
+**Formato:** toda diretiva termina com `;`. As linhas `server {`, `location <caminho> {` e `}` não levam `;`, e a `{` fica na mesma linha. `#` começa um comentário. Diretiva desconhecida, argumento inválido ou diretiva repetida são erro de config, com o número da linha. Caminhos relativos (`root`, `upload_store`, interpretadores do CGI) são relativos ao diretório de onde o servidor foi iniciado.
+
 ### Diretivas de Configuração
+
+**Bloco `server`**
 
 | Diretiva | Descrição | Exemplo |
 |-----------|-----------|---------|
-| `listen` | Número da porta | `listen 8080;` |
-| `server_name` | Nome do host do servidor | `server_name localhost;` |
-| `root` | Diretório raiz de documentos | `root ./www;` |
+| `listen` | Porta ou `interface:porta`; pode repetir | `listen 127.0.0.1:8080;` |
+| `server_name` | Nome usado para escolher o servidor pelo header `Host` | `server_name localhost;` |
+| `root` | Diretório raiz de documentos | `root www;` |
+| `index` | Arquivo padrão para diretórios (herdado pelas locations) | `index index.html;` |
+| `error_page` | Página de erro personalizada (caminho relativo ao `root`) | `error_page 404 /404.html;` |
+| `client_max_body_size` | Tamanho máximo do corpo (sufixos K, M, G) | `client_max_body_size 10M;` |
+| `client_timeout` | Segundos sem atividade até fechar a conexão (padrão 60) | `client_timeout 30;` |
+
+**Bloco `location`**
+
+| Diretiva | Descrição | Exemplo |
+|-----------|-----------|---------|
+| `root` | Diretório raiz da rota | `root www/cgi-bin;` |
 | `index` | Arquivo padrão para diretórios | `index index.html;` |
-| `error_page` | Página de erro personalizada | `error_page 404 /404.html;` |
-| `client_max_body_size` | Tamanho máximo de corpo de requisição | `client_max_body_size 1000000;` |
-| `allow_methods` | Métodos HTTP permitidos | `allow_methods GET POST;` |
-| `cgi_ext` | Extensão de script CGI | `cgi_ext .py;` |
-| `cgi_path` | Caminho do interpretador CGI | `cgi_path /usr/bin/python3;` |
-| `return` | Redirecionamento HTTP | `return 302 https://example.com;` |
-| `upload_store` | Diretório de upload | `upload_store ./www/uploads/;` |
-| `autoindex` | Listagem de diretório | `autoindex on;` |
+| `autoindex` | Listagem de diretório (`on`/`off`) | `autoindex on;` |
+| `allow_methods` | Métodos aceitos (`GET`, `POST`, `DELETE`) | `allow_methods GET POST;` |
+| `cgi_ext` + `cgi_path` | Um par extensão → interpretador | `cgi_ext .py;` `cgi_path /usr/bin/python3;` |
+| `cgi` | Extensão → interpretador; pode repetir | `cgi .sh /bin/sh;` |
+| `cgi_methods` | Métodos que executam o CGI (os outros servem o arquivo) | `cgi_methods POST;` |
+| `client_max_body_size` | Limite de corpo da rota | `client_max_body_size 100;` |
+| `upload_store` | Diretório de upload (precisa existir) | `upload_store www/uploads;` |
+| `return` | Redirecionamento (301, 302, 303, 307, 308) | `return 302 https://example.com;` |
+
+Regras de cada servidor:
+- Mesmo `interface:porta` com `server_name` diferentes = virtual hosts. Mesmo `interface:porta` com o mesmo `server_name` é recusado (`conf/duplicate.conf`).
+- Upload: formulário `multipart/form-data` (um ou vários arquivos) ou corpo cru, salvo com o último componente da URL. Um arquivo existente nunca é sobrescrito (`nome_1.ext`, `nome_2.ext`...). Resposta `201 Created` com `Location`.
+- CGI: roda no diretório do script, com `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_INFO`, `QUERY_STRING`, `REQUEST_URI`, `SERVER_NAME`, `SERVER_PORT`, `REMOTE_ADDR`, `CONTENT_LENGTH`, `CONTENT_TYPE` e um `HTTP_*` por header. Os headers devolvidos pelo script (ex.: `Set-Cookie`) chegam ao cliente. Script inexistente: o interpretador decide (o tester da 42 exige isso para `.bla`).
+
+### Configs de Demonstração (`conf/`)
+
+| Arquivo | Demonstra |
+|---|---|
+| `conf/multi_port.conf` | 2 portas com sites diferentes (8082 e 8083) |
+| `conf/vhosts.conf` | mesma porta com `server_name` diferentes (`curl --resolve`) |
+| `conf/duplicate.conf` | mesma `interface:porta` + `server_name` repetidos: **não sobe** |
+| `conf/interface.conf` | `listen 127.0.0.1:8086` |
+| `conf/limits.conf` | `client_max_body_size` pequeno + páginas de erro 404, 405 e 413 |
 
 ---
 
@@ -209,7 +251,28 @@ curl -X DELETE http://localhost:8080/testfile.txt
 curl http://localhost:8080/cgi-bin/hello.py
 
 # Testar sessão/cookies
-curl http://localhost:8080/cgi-bin/session.py
+curl -i http://localhost:8080/cgi-bin/session.py
+
+# Testar o CGI em shell
+curl "http://localhost:8080/cgi-bin/hello.sh?nome=42SP"
+```
+
+### Testes Automatizados
+
+```bash
+make && python3 tests/run_tests.py            # todos os casos (T01–T61)
+python3 tests/run_tests.py --skip-slow        # sem os casos de mais de 10 s
+```
+
+Detalhes em `tests/README.md`. Os testes sobem `./webserv tests/test.conf` nas portas 8180/8181.
+
+### Tester da 42
+
+O `webserv.conf` é compatível com o tester oficial. O `tester` e o `cgi_tester` **não** são versionados: copie-os para a raiz do repositório (o config usa `./cgi_tester`), rode e apague depois:
+
+```bash
+./webserv webserv.conf &
+./tester http://localhost:8080
 ```
 
 ### Testes Avançados
@@ -231,10 +294,8 @@ Host: localhost
 ## Conformidade com Especificação HTTP
 
 O servidor implementa HTTP/1.1 conforme especificado em:
-- **RFC 7230**: HTTP/1.1 Message Syntax and Routing
+- **RFC 7230**: HTTP/1.1 Message Syntax and Routing (incluindo `Transfer-Encoding: chunked`)
 - **RFC 7231**: HTTP/1.1 Semantics and Content
-- **RFC 7232**: HTTP/1.1 Conditional Requests
-- **RFC 7233**: HTTP/1.1 Range Requests
 - **RFC 3875**: Common Gateway Interface (CGI/1.1)
 
 ### Códigos de Status Suportados
@@ -242,16 +303,22 @@ O servidor implementa HTTP/1.1 conforme especificado em:
 | Código | Significado |
 |--------|------------|
 | 200 | OK |
-| 201 | Created (Criado) |
-| 301 | Moved Permanently (Movido Permanentemente) |
-| 302 | Found (Encontrado - Redirecionamento Temporário) |
-| 400 | Bad Request (Requisição Inválida) |
-| 403 | Forbidden (Acesso Proibido) |
-| 404 | Not Found (Não Encontrado) |
-| 405 | Method Not Allowed (Método Não Permitido) |
-| 413 | Payload Too Large (Payload Muito Grande) |
-| 500 | Internal Server Error (Erro Interno do Servidor) |
-| 504 | Gateway Timeout (Timeout do Gateway) |
+| 100 | Continue (resposta a `Expect: 100-continue`) |
+| 201 | Created (upload salvo; header `Location`) |
+| 301, 302, 303, 307, 308 | Redirecionamentos configurados com `return` |
+| 400 | Bad Request (requisição malformada, sem `Host` em HTTP/1.1, multipart inválido) |
+| 403 | Forbidden (sem permissão de leitura; DELETE sem permissão ou em diretório) |
+| 404 | Not Found |
+| 405 | Method Not Allowed (com header `Allow`) |
+| 408 | Request Timeout (requisição incompleta após `client_timeout`) |
+| 413 | Payload Too Large (verificado assim que os headers chegam) |
+| 414 | URI Too Long (alvo com mais de 8 KB) |
+| 431 | Request Header Fields Too Large (headers com mais de 16 KB) |
+| 500 | Internal Server Error (CGI terminou com erro) |
+| 501 | Not Implemented (`Transfer-Encoding` diferente de `chunked`) |
+| 502 | Bad Gateway (CGI sem bloco de headers) |
+| 504 | Gateway Timeout (CGI 30 s sem produzir saída) |
+| 505 | HTTP Version Not Supported |
 
 ### Métodos Suportados
 
@@ -265,7 +332,7 @@ O servidor implementa HTTP/1.1 conforme especificado em:
 
 ### Modelo Event-Driven Não-Bloqueante
 
-Webserv usa uma única chamada `poll()` para multiplex I/O em todos os descritores de arquivo:
+Webserv usa uma única chamada `poll()` para multiplexar todo o I/O. O conjunto de descritores é remontado a cada volta do loop a partir do estado de cada conexão, e cada descritor recebe no máximo uma leitura ou escrita por volta:
 
 ```
 ┌─────────────────────────────────┐
@@ -275,6 +342,8 @@ Webserv usa uma única chamada `poll()` para multiplex I/O em todos os descritor
 │  Server Sockets (Accept)        │
 │  Client Sockets (Read/Write)    │
 │  CGI Pipes (Output)             │
+│  Arquivos (corpo, upload,       │
+│  saída do CGI, resposta)        │
 │                                 │
 └─────────────────────────────────┘
      ↓                ↓              ↓
@@ -286,27 +355,26 @@ Webserv usa uma única chamada `poll()` para multiplex I/O em todos os descritor
 
 **Por que poll()?** Ele monitora todos os descritores de arquivo em uma única chamada de sistema, eliminando a sobrecarga de verificações por descritor e habilitando verdadeira operação não-bloqueante.
 
+**Arquivos também passam pelo `poll()`.** O corpo da requisição, os uploads e a saída do CGI são acumulados em memória (no máximo 1 MB por conexão; acima disso o servidor para de ler o socket ou o pipe) e gravados quando o `poll()` indica o arquivo pronto. A resposta a partir de arquivo é lida do mesmo jeito. As páginas de erro são carregadas na inicialização, junto com o config. Fora do loop só há leitura do config e o processo filho do CGI. O `errno` nunca é consultado: o retorno de cada chamada decide o que fazer.
+
 ### Divisão de Módulos
 
-**Módulo Config**
-- Faz parsing de `webserv.conf` usando tokenizador customizado
-- Valida diretivas e constrói configuração hierárquica
-- Suporta blocos server/location aninhados
-- Retorna objetos `ServerConfig` estruturados
+**Módulo Config** (`Config`, `ServerConfig`, `LocationConfig`)
+- Parser estrito: diretiva desconhecida, argumento inválido, `;` faltando ou diretiva repetida param o servidor com `Config error at line N: ...`
+- Resolve `listen interface:porta` com `getaddrinfo` e recusa servidores duplicados e endereços conflitantes
+- Converte caminhos relativos em absolutos (a partir do `PWD`, validado com `stat`) e carrega as páginas de erro na memória
 
-**Módulo HTTP**
-- Faz parsing de requisições HTTP brutas de buffers de socket
-- Gera headers de resposta HTTP corretos
-- Manipula execução CGI e saída de script
-- Gerencia dados de cookies e sessão
-- Implementa todos os códigos de status e páginas de erro
+**Módulo HTTP** (`HttpRequest`, `HttpResponse`, `CgiHandler`, `Multipart`)
+- `HttpRequest`: linha de requisição, headers (nomes sem diferenciar maiúsculas), decodificação de `%XX` e normalização de `.`/`..`
+- `HttpResponse` decide a resposta em duas fases: assim que os headers chegam (erros, redirect, GET, DELETE, limite de corpo) e depois do corpo (upload, login de sessão)
+- `CgiHandler`: ambiente do CGI, `fork`/`execve` no diretório do script e leitura dos headers devolvidos pelo script
+- `Multipart`: parser incremental de `multipart/form-data`, alimentado à medida que o corpo chega
 
-**Módulo Server**
-- Implementa event loop baseado em poll()
-- Gerencia criação e binding de socket
-- Manipula ciclo de vida de conexão de cliente
-- Encanamentos de saída CGI de volta para clientes
-- Implementa shutdown gracioso
+**Módulo Server** (`WebServ`, `Client`, `FileQueue`, `SocketUtils`)
+- `WebServ`: o loop do `poll()`; cada `Client` passa por `READING_HEADERS` → `READING_BODY` → `FLUSHING_BODY` → `CGI_RUNNING` → `SENDING`
+- `Client`: estado da conexão, decodificação do corpo (Content-Length ou chunked) e buffers de envio
+- `FileQueue`: escritas em arquivo (corpo, uploads, saída do CGI) feitas só quando o `poll()` libera
+- Timeouts de cliente (408) e de CGI (504), exceções isoladas por conexão (500) e encerramento limpo com SIGINT/SIGTERM
 
 ---
 
@@ -320,13 +388,13 @@ Webserv usa uma única chamada `poll()` para multiplex I/O em todos os descritor
 - Interface mais limpa para gerenciar muitos sockets
 - Melhor performance com conjuntos de descritores de arquivo esparsos
 
-### 2. Rastreamento de Processo CGI Baseado em Map
+### 2. Estado do CGI dentro do Cliente
 
-**Escolha:** `std::map<int, CgiProcess>` para rastrear pipes  
+**Escolha:** cada `Client` guarda o pid, o pipe e a saída do seu CGI  
 **Justificativa:**
-- Lookup O(log n) por fd de pipe
-- Limpeza automática no término do processo
-- Compatível com C++98
+- O fim do CGI é detectado com `waitpid(..., WNOHANG)`, sem travar o loop
+- CGI travado: `SIGKILL` após 30 s sem produzir saída e resposta 504 (como o `fastcgi_read_timeout` do NGINX: um CGI lento que continua respondendo não é cortado)
+- Ao encerrar (Ctrl+C ou `kill`), os CGIs vivos são mortos e os temporários apagados
 
 ### 3. Matching de Caminho Mais Longo para Locations
 
@@ -345,9 +413,9 @@ Webserv usa uma única chamada `poll()` para multiplex I/O em todos os descritor
 - Evita complexidade de threading
 - Separação limpa entre parent/child
 
-### 5. Global Sessions Map
+### 5. Mapa de Sessões no Servidor
 
-**Escolha:** Static `std::map` em HttpResponse  
+**Escolha:** `std::map` membro de `WebServ`  
 **Justificativa:**
 - Dados de sessão sobrevivem através de requisições HTTP
 - Acesso simples sem chains de ponteiros complexas
@@ -365,12 +433,13 @@ Além da especificação necessária, esta implementação inclui:
 - Persistência de dados de sessão
 
 ✨ **Gerenciamento de Sessão**
-- Geração automática de ID de sessão (UUID)
-- Armazenamento de sessão no servidor
-- Persistência de sessão em múltiplas requisições
+- ID de sessão imprevisível (tempo + contador + `rand`, em hexadecimal)
+- Armazenamento de sessão no servidor; sessões com mais de 1 h são descartadas
+- Nome do usuário escapado no HTML (sem XSS)
+- Rotas `/session_login` → `/session_profile`; `www/cgi-bin/session.py` mostra um cookie definido pelo CGI (`cgi_visits`, com nome próprio para não sobrescrever o `session_id`)
 
 ✨ **Testes de Tratamento de Erro**
-- Scripts de demonstração para timeout (infinite_loop.py)
+- Scripts de demonstração para timeout (infinite_loop.py, 504 após 30 s)
 - Recuperação de erro (error_script.py)
 - Automação de teste abrangente
 
@@ -389,14 +458,14 @@ fuser -k 8080/tcp
 
 ### Script CGI Não Executando
 - Verifique se `cgi_path` aponta para um interpretador válido
-- Verifique permissões do script: `chmod +x script.py`
+- O script não precisa de `chmod +x`: o interpretador o recebe como argumento
 - Verifique se `cgi_ext` corresponde à extensão do script
 - Verifique saída CGI: `curl http://localhost:8080/cgi-bin/hello.py`
 
 ### Erros de Parsing de Configuração
-- Valide sintaxe webserv.conf (ponto-e-vírgula e chaves faltando)
-- Verifique se caminhos de arquivo existem (root, cgi_path, upload_store)
-- Verifique se não há diretivas listen conflitantes
+- A mensagem `Config error at line N: ...` aponta a linha e o motivo
+- `upload_store` precisa existir e ser diretório; o arquivo de cada `error_page` precisa existir
+- Todo `server` precisa de pelo menos um `listen`; o mesmo `interface:porta` com o mesmo `server_name` é recusado, assim como `0.0.0.0:porta` junto com um endereço específico na mesma porta
 
 ---
 
@@ -423,11 +492,10 @@ fuser -k 8080/tcp
 Este projeto utilizou assistência de IA para:
 
 1. **Consultoria Técnica** - Interpretação de RFC, decisões de compatibilidade C++98, padrões de arquitetura poll()
-2. **Geração de Código** - Estrutura inicial para parser de config, handlers de requisição/resposta HTTP, utilitários de socket
-3. **Documentação** - Matrizes de conformidade RFC, diagramas de arquitetura, guias técnicos para cada módulo
-4. **Debugging** - Análise de comportamento poll(), setup de variáveis de ambiente CGI, formatação de headers HTTP
-5. **Automação de Testes** - Criação de scripts de teste abrangentes, scripts CGI de demonstração, verificação de recursos
-6. **Code Review** - Verificação de conformidade C++98, correção de I/O não-bloqueante, gerenciamento de memória
+2. **Documentação** - Matrizes de conformidade RFC, diagramas de arquitetura, guias técnicos para cada módulo
+3. **Debugging** - Análise de comportamento poll(), setup de variáveis de ambiente CGI, formatação de headers HTTP
+4. **Automação de Testes** - Criação da bateria `tests/run_tests.py` (T01–T61), scripts CGI de demonstração, verificação de recursos e comparação com o tester da 42
+5. **Code Review** - Verificação de conformidade C++98, correção de I/O não-bloqueante, gerenciamento de memória
 
 A IA serviu como um consultor técnico e gerador de testes/frontend, enquanto os desenvolvedores mantiveram compreensão total e controle da implementação final.
 
